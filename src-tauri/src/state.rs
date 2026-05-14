@@ -53,6 +53,7 @@ pub struct AppState {
 #[derive(Debug, Default)]
 struct Inner {
     proxy: Option<crate::proxy::ProxyHandle>,
+    passive: Option<crate::passive::PassiveHandle>,
     correlator: Option<Arc<ProtoCorrelator>>,
     started_at: Option<Instant>,
 }
@@ -115,20 +116,25 @@ impl AppState {
     }
 
     pub fn is_capturing(&self) -> bool {
-        let has_proxy = self.inner.lock().proxy.is_some();
-        has_proxy || self.proxy_pending.load(Ordering::Acquire)
+        let any = {
+            let inner = self.inner.lock();
+            inner.proxy.is_some() || inner.passive.is_some()
+        };
+        any || self.proxy_pending.load(Ordering::Acquire)
     }
 
-    /// Atomically reserve the proxy slot. Returns `true` if no proxy is
-    /// currently running and no other caller has reserved the slot.
-    /// The reservation MUST be cleared by `install_proxy()` on success
+    /// Atomically reserve the capture slot. Returns `true` only when
+    /// no proxy AND no passive capture are currently running AND no
+    /// other caller has reserved the slot. The reservation MUST be
+    /// cleared by `install_proxy()` / `install_passive()` on success
     /// or `release_proxy_slot()` on failure.
     pub fn try_claim_proxy_slot(&self) -> bool {
-        let already_running = self.inner.lock().proxy.is_some();
-        if already_running {
+        let inner = self.inner.lock();
+        let busy = inner.proxy.is_some() || inner.passive.is_some();
+        drop(inner);
+        if busy {
             return false;
         }
-        // CAS only succeeds when no other caller is mid-start.
         self.proxy_pending
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -136,6 +142,49 @@ impl AppState {
 
     pub fn release_proxy_slot(&self) {
         self.proxy_pending.store(false, Ordering::Release);
+    }
+
+    /// Install the passive-capture handle alongside its correlator.
+    /// Symmetric with `install_proxy` — clears the pending reservation.
+    pub fn install_passive(
+        &self,
+        handle: crate::passive::PassiveHandle,
+        correlator: Arc<ProtoCorrelator>,
+    ) {
+        {
+            let mut guard = self.inner.lock();
+            guard.passive = Some(handle);
+            guard.correlator = Some(correlator);
+            guard.started_at = Some(Instant::now());
+        }
+        self.proxy_pending.store(false, Ordering::Release);
+    }
+
+    pub fn take_passive(&self) -> Option<crate::passive::PassiveHandle> {
+        let taken = {
+            let mut guard = self.inner.lock();
+            // Only drop correlator + started_at when no proxy is in play.
+            // Proxy/passive are mutually exclusive at the slot level, so
+            // these always release together — guard against future
+            // changes by checking proxy.is_some() before clearing.
+            if guard.proxy.is_none() {
+                guard.started_at = None;
+                guard.correlator = None;
+            }
+            guard.passive.take()
+        };
+        self.proxy_pending.store(false, Ordering::Release);
+        taken
+    }
+
+    /// Borrow the active `PassiveHandle` long enough to capture its
+    /// summary, then drop the lock.
+    pub fn passive_summary(&self) -> Option<crate::passive::PassiveSummary> {
+        self.inner
+            .lock()
+            .passive
+            .as_ref()
+            .map(crate::passive::PassiveHandle::summary)
     }
 
     pub fn elapsed_secs(&self) -> f64 {

@@ -67,6 +67,11 @@ tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pemfile = "2"
 webpki-roots = "0.26"
+# Passive (proxyless) capture path: open a NIC, slice Kafka frames out
+# of reassembled TCP streams, feed the same correlator + record sink
+# as the proxy. Pure-Rust on macOS/Linux (raw sockets / BPF); pulls in
+# WinPcap/Npcap on Windows.
+pnet = "0.35"
 
 [target."cfg(not(any(target_os = \"android\", target_os = \"ios\")))".dependencies]
 tauri-plugin-updater = "2"

@@ -586,6 +586,234 @@ pub async fn stop_proxy(state: State<'_, AppState>) -> Result<()> {
     Ok(())
 }
 
+/// Enumerate the host's network interfaces so the Connection dialog
+/// can render an interface dropdown for the passive (proxyless)
+/// capture mode. Cheap — pnet just reads `getifaddrs(3)`.
+#[tauri::command]
+pub fn list_capture_interfaces() -> Vec<crate::passive_capture::InterfaceInfo> {
+    crate::passive_capture::list_interfaces()
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantBpfAccessResult {
+    pub ok: bool,
+    /// Empty on success. Populated with the osascript error string
+    /// on failure (user cancelled, Touch ID failed, etc.).
+    pub message: String,
+}
+
+/// macOS-only: shell out to `osascript` and pop the system admin prompt
+/// to run `chmod 644 /dev/bpf*` as root. Side effects last **until the
+/// next reboot** — macOS recreates the BPF devices fresh on every boot
+/// with default perms. Returns `ok: false` rather than erroring when
+/// the user cancels the prompt, so the dialog can show a soft hint
+/// instead of a hard error banner.
+#[tauri::command]
+pub async fn grant_bpf_access() -> Result<GrantBpfAccessResult> {
+    #[cfg(target_os = "macos")]
+    {
+        // `with administrator privileges` triggers the macOS auth dialog
+        // (Touch ID where available). We don't redirect stderr/stdout
+        // separately; osascript merges them when `do shell script`
+        // fails, which is what we want surfaced to the user.
+        // pnet opens `/dev/bpfN` with O_RDWR (BPF is bidirectional), so
+        // `chmod 644` would still fail with EACCES on the write bit —
+        // 666 is what actually makes the device usable by a non-root
+        // capture process. Same precedent as Wireshark's ChmodBPF.
+        let output = tokio::process::Command::new("osascript")
+            .arg("-e")
+            .arg("do shell script \"chmod 666 /dev/bpf*\" with administrator privileges")
+            .output()
+            .await
+            .map_err(|err| KaptureError::Config(format!("osascript spawn failed: {err}")))?;
+        if output.status.success() {
+            Ok(GrantBpfAccessResult {
+                ok: true,
+                message: String::new(),
+            })
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Ok(GrantBpfAccessResult {
+                ok: false,
+                message: if stderr.is_empty() {
+                    "permission grant was cancelled".to_owned()
+                } else {
+                    stderr
+                },
+            })
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(GrantBpfAccessResult {
+            ok: false,
+            message: "grant_bpf_access is macOS-only".to_owned(),
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassiveStatus {
+    pub interface: String,
+    pub watched_endpoints: Vec<(String, u16)>,
+}
+
+/// Start passive (proxyless) capture on `interface`, watching either a
+/// specific `(host, port)` if `target_host` is set, or every TCP flow
+/// on `target_port` otherwise. Mutually exclusive with `start_proxy` —
+/// the active capture slot fits one source at a time.
+#[tauri::command]
+pub async fn start_passive_capture(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    interface: String,
+    target_host: Option<String>,
+    target_port: u16,
+) -> Result<PassiveStatus> {
+    // Same teardown order as start_proxy_impl: shut down whatever is
+    // running so the new session starts clean.
+    if let Some(handle) = state.take_proxy() {
+        handle.stop().await;
+    }
+    if let Some(handle) = state.take_passive() {
+        handle.stop();
+    }
+    if !state.try_claim_proxy_slot() {
+        return Err(KaptureError::AlreadyProxying);
+    }
+    state.buffer.clear();
+    state.set_pinned_messages(None);
+    state.set_pinned_proto_frames(None);
+    state.set_schema_registry(None);
+
+    let iface_trimmed = interface.trim().to_owned();
+    if iface_trimmed.is_empty() {
+        state.release_proxy_slot();
+        return Err(KaptureError::Config(
+            "interface must be non-empty".to_owned(),
+        ));
+    }
+    if target_port == 0 {
+        state.release_proxy_slot();
+        return Err(KaptureError::Config(
+            "target port must be non-zero".to_owned(),
+        ));
+    }
+
+    let host_trimmed = empty_to_none(target_host).map(|h| h.trim().to_owned());
+    let mut config = crate::passive::PassiveConfig::new(iface_trimmed.clone(), target_port);
+    if let Some(host) = host_trimmed {
+        if !host.is_empty() {
+            config = config.with_target(host, target_port);
+        }
+    }
+
+    let correlator = Arc::new(ProtoCorrelator::new());
+    let buffer = Arc::clone(&state.buffer);
+    let filter = Arc::clone(&state.filter);
+
+    let (msg_tx, mut msg_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::message::CapturedMessage>();
+    let sink: crate::proxy_handle::RecordSink = Arc::new(move |mut message| {
+        // No schema registry in passive mode (Phase 1): mark records
+        // that carry a schema ref as NO_REGISTRY so the UI doesn't show
+        // a stuck "resolving…" spinner. Same fallback the proxy uses
+        // when no SR is configured.
+        let has_ref = message.schema_id.is_some() || message.schema_guid.is_some();
+        if has_ref {
+            message.schema_kind = Some("NO_REGISTRY".to_owned());
+        }
+        buffer.push(message.clone());
+        let _ = msg_tx.send(message);
+    });
+    let app_for_batcher = app.clone();
+    let filter_for_batcher = Arc::clone(&filter);
+    tauri::async_runtime::spawn(async move {
+        let mut pending: Vec<crate::message::CapturedMessage> =
+            Vec::with_capacity(MESSAGE_BATCH_FLUSH_LEN);
+        let mut flush_timer = tokio::time::interval(MESSAGE_BATCH_FLUSH_INTERVAL);
+        flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                n = msg_rx.recv_many(&mut pending, MESSAGE_BATCH_FLUSH_LEN) => {
+                    if n == 0 {
+                        if !pending.is_empty() {
+                            emit_message_batch(&app_for_batcher, &filter_for_batcher, &mut pending);
+                        }
+                        break;
+                    }
+                    if pending.len() >= MESSAGE_BATCH_FLUSH_LEN {
+                        emit_message_batch(&app_for_batcher, &filter_for_batcher, &mut pending);
+                    }
+                }
+                _ = flush_timer.tick() => {
+                    if !pending.is_empty() {
+                        emit_message_batch(&app_for_batcher, &filter_for_batcher, &mut pending);
+                    }
+                }
+            }
+        }
+    });
+
+    let handle = match crate::passive::PassiveHandle::start(config, Arc::clone(&correlator), sink) {
+        Ok(h) => h,
+        Err(err) => {
+            state.release_proxy_slot();
+            return Err(KaptureError::Passive(err.to_string()));
+        }
+    };
+    let summary = handle.summary();
+    state.install_passive(handle, correlator);
+    spawn_stats_emitter(&app);
+    info!(interface = %iface_trimmed, "passive capture started");
+    Ok(PassiveStatus {
+        interface: summary.interface,
+        watched_endpoints: summary.watched_endpoints,
+    })
+}
+
+#[tauri::command]
+pub fn stop_passive_capture(state: State<'_, AppState>) -> Result<()> {
+    pin_capture_snapshot(&state);
+    let Some(handle) = state.take_passive() else {
+        return Err(KaptureError::NotProxying);
+    };
+    handle.stop();
+    info!("passive capture stopped");
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassiveStatusSummary {
+    pub capturing: bool,
+    pub interface: Option<String>,
+    pub watched_endpoints: Vec<(String, u16)>,
+    pub active_flows: usize,
+}
+
+/// Snapshot of the active passive capture. Mirrors `proxy_status`.
+#[tauri::command]
+pub fn passive_status(state: State<'_, AppState>) -> PassiveStatusSummary {
+    state.passive_summary().map_or(
+        PassiveStatusSummary {
+            capturing: false,
+            interface: None,
+            watched_endpoints: Vec::new(),
+            active_flows: 0,
+        },
+        |s| PassiveStatusSummary {
+            capturing: true,
+            interface: Some(s.interface),
+            watched_endpoints: s.watched_endpoints,
+            active_flows: s.active_flows,
+        },
+    )
+}
+
 /// Snapshot both rings into the `AppState` pinned maps. Shared by
 /// pause and `stop_proxy` so detail lookups keep resolving after
 /// the live rings either evict the row or vanish entirely.

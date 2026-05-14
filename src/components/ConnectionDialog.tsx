@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState, type JSX } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  CaptureInterface,
+  CaptureMode,
+  GrantBpfAccessResult,
   LoadedProfile,
+  PassiveStatus,
   ProbeResult,
   ProfileMetadata,
   ProxySaslArgs,
@@ -13,6 +17,12 @@ import type {
 } from "../types";
 
 const DEFAULT_LISTEN_PORT = 9092;
+const DEFAULT_PASSIVE_PORT = 9092;
+
+/** Best-effort macOS detection. Tauri exposes the real platform via
+ *  `@tauri-apps/api/os` but we already infer from the user agent in
+ *  enough places that a no-extra-import probe is preferable. */
+const IS_MACOS = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 /** localStorage key for the last profile that successfully started a proxy. */
 const LAST_PROFILE_KEY = "kapture.lastProfile";
 
@@ -60,6 +70,23 @@ export function ConnectionDialog({
   pending,
   error,
 }: Props): JSX.Element {
+  const [captureMode, setCaptureMode] = useState<CaptureMode>("proxy");
+  // macOS BPF permission: `chmod 666 /dev/bpf*` resets on every reboot,
+  // so the grant flow is recurring. `grantBusy` blocks double-clicks
+  // while osascript is up; `grantNotice` shows the post-grant status
+  // (or a cancel hint) until the user starts a capture.
+  const [grantBusy, setGrantBusy] = useState(false);
+  const [grantNotice, setGrantNotice] = useState<string | null>(null);
+  // Passive (proxyless) form state. Interface list is enumerated lazily
+  // on first switch to passive mode — getifaddrs is cheap but doing it
+  // on every mount would be wasted work for users that never touch
+  // passive mode.
+  const [interfaces, setInterfaces] = useState<CaptureInterface[]>([]);
+  const [selectedInterface, setSelectedInterface] = useState<string>("");
+  const [passiveTargetHost, setPassiveTargetHost] = useState<string>("");
+  const [passiveTargetPort, setPassiveTargetPort] = useState<number>(DEFAULT_PASSIVE_PORT);
+  const interfacesLoadedRef = useRef(false);
+
   const [upstream, setUpstream] = useState(initial?.upstream ?? defaultUpstream);
   const [listenPort, setListenPort] = useState(DEFAULT_LISTEN_PORT);
   // Upstream TLS. Defence in depth: secrets never round-trip through
@@ -198,6 +225,31 @@ export function ConnectionDialog({
       window.removeEventListener("keydown", onKey);
     };
   }, [onCancel, profileNameInput]);
+
+  // Lazy-load the interface list the first time the user switches to
+  // passive mode. Pre-select a loopback by default since the typical
+  // first-run flow is "I'm debugging a producer on my laptop".
+  useEffect(() => {
+    if (captureMode !== "passive" || interfacesLoadedRef.current) {
+      return;
+    }
+    interfacesLoadedRef.current = true;
+    void (async () => {
+      try {
+        const list = await invoke<CaptureInterface[]>("list_capture_interfaces");
+        setInterfaces(list);
+        if (selectedInterface === "") {
+          const preferred =
+            list.find((i) => i.isLoopback && i.isUp) ?? list.find((i) => i.isUp) ?? list[0];
+          if (preferred !== undefined) {
+            setSelectedInterface(preferred.name);
+          }
+        }
+      } catch (err) {
+        console.warn("list_capture_interfaces failed", err);
+      }
+    })();
+  }, [captureMode, selectedInterface]);
 
   /**
    * Drop the inline Test result. Called from every form-field setter
@@ -394,6 +446,64 @@ export function ConnectionDialog({
     }
   }
 
+  async function grantBpfAccess(): Promise<void> {
+    setGrantBusy(true);
+    setGrantNotice(null);
+    try {
+      const result = await invoke<GrantBpfAccessResult>("grant_bpf_access");
+      if (result.ok) {
+        setGrantNotice("✓ Granted — valid until next reboot.");
+      } else {
+        setGrantNotice(`Not granted — ${result.message}`);
+      }
+    } catch (err) {
+      setGrantNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGrantBusy(false);
+    }
+  }
+
+  function submitPassive(): void {
+    const ifaceTrimmed = selectedInterface.trim();
+    if (ifaceTrimmed === "") {
+      setValidationError("Pick a network interface.");
+      return;
+    }
+    if (passiveTargetPort < 1 || passiveTargetPort > 65535) {
+      setValidationError("Target port must be between 1 and 65535.");
+      return;
+    }
+    setValidationError(null);
+    onProxyStarting();
+    void (async () => {
+      try {
+        const hostTrimmed = passiveTargetHost.trim();
+        const status = await invoke<PassiveStatus>("start_passive_capture", {
+          interface: ifaceTrimmed,
+          targetHost: hostTrimmed === "" ? null : hostTrimmed,
+          targetPort: passiveTargetPort,
+        });
+        // Synthesize a ProxyStatus shape so the rest of the UI can stay
+        // mode-agnostic: TopBar pill, StatusBar, etc. all key off
+        // `connection.proxyStatus`. Listen addr becomes the interface
+        // name; upstream is a human-readable summary of watched
+        // endpoints (just the first one for now — the SidePanel surfaces
+        // the full list separately if we add a passive_status poll).
+        const upstreamSummary =
+          status.watchedEndpoints.length > 0
+            ? status.watchedEndpoints.map(([h, p]) => `${h}:${p}`).join(", ")
+            : `*:${passiveTargetPort}`;
+        onProxyStarted({
+          listenAddr: `passive: ${status.interface}`,
+          upstream: upstreamSummary,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        onProxyError(message);
+      }
+    })();
+  }
+
   async function deleteSelectedProfile(): Promise<void> {
     if (selectedProfile === "") {
       return;
@@ -415,6 +525,10 @@ export function ConnectionDialog({
   }
 
   const submit = (): void => {
+    if (captureMode === "passive") {
+      submitPassive();
+      return;
+    }
     const trimmedUpstream = upstream.trim();
     if (useSasl && (saslUsername.trim() === "" || saslPassword === "")) {
       setValidationError("Upstream SASL requires both username and password.");
@@ -513,7 +627,7 @@ export function ConnectionDialog({
         }}
       >
         <div className="dialog__header">
-          <h2 className="dialog__title">{isEditing ? "Edit proxy" : "Start proxy"}</h2>
+          <h2 className="dialog__title">{isEditing ? "Edit capture" : "Start capture"}</h2>
           {onCancel ? (
             <button
               type="button"
@@ -526,215 +640,398 @@ export function ConnectionDialog({
             </button>
           ) : null}
         </div>
-        <div className="dialog__profile-row">
-          <select
-            className="dialog__input"
-            value={selectedProfile}
-            onChange={(e) => {
-              void applyProfile(e.target.value);
-            }}
-            disabled={profileBusy}
-          >
-            <option value="">— New proxy —</option>
-            {profiles.map((p) => (
-              <option key={p.name} value={p.name}>
-                {p.name} ({p.bootstrapServers})
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              void deleteSelectedProfile();
-            }}
-            disabled={profileBusy || selectedProfile === ""}
-            title="Delete this profile"
-          >
-            Delete
-          </button>
-        </div>
-        {profileError !== null ? <p className="dialog__error">{profileError}</p> : null}
         <div className="dialog__section">
-          <div className="dialog__section-title">Bootstrap</div>
-          <label className="dialog__field">
-            <span className="dialog__label">Bootstrap servers</span>
-            <input
-              className="dialog__input"
-              value={upstream}
-              onChange={(e) => {
-                setUpstream(e.target.value);
-                clearTestResult();
-              }}
-              placeholder="kafka.example.com:9092"
-              spellCheck={false}
-              autoComplete="off"
-              required
-            />
-          </label>
-          <label className="dialog__check">
-            <input
-              type="checkbox"
-              checked={useTls}
-              onChange={(e) => {
-                setUseTls(e.target.checked);
-                clearTestResult();
-              }}
-            />
-            <span>Bootstrap server uses TLS</span>
-          </label>
-          {useTls ? (
-            <>
-              <label className="dialog__field">
-                <span className="dialog__label">
-                  CA certificate path (optional)
-                  <span className="dialog__hint-inline">empty = system roots</span>
-                </span>
-                <input
-                  className="dialog__input"
-                  value={tlsCaPath}
-                  onChange={(e) => {
-                    setTlsCaPath(e.target.value);
-                    clearTestResult();
-                  }}
-                  placeholder="/path/to/ca.pem"
-                  spellCheck={false}
-                  autoComplete="off"
-                />
-              </label>
-              <label className="dialog__check">
-                <input
-                  type="checkbox"
-                  checked={tlsSkipHostname}
-                  onChange={(e) => {
-                    setTlsSkipHostname(e.target.checked);
-                    clearTestResult();
-                  }}
-                />
-                <span>Skip hostname verification</span>
-              </label>
-            </>
-          ) : null}
-          <label className="dialog__check">
-            <input
-              type="checkbox"
-              checked={useSasl}
-              onChange={(e) => {
-                setUseSasl(e.target.checked);
-                clearTestResult();
-              }}
-            />
-            <span>Bootstrap server requires SASL</span>
-          </label>
-          {useSasl ? (
-            <>
-              <label className="dialog__field">
-                <span className="dialog__label">Mechanism</span>
-                <select
-                  className="dialog__input"
-                  value={saslMechanism}
-                  onChange={(e) => {
-                    setSaslMechanism(e.target.value as SaslMechanism);
-                    clearTestResult();
-                  }}
-                >
-                  <option value="PLAIN">SASL/PLAIN</option>
-                  <option value="SCRAM-SHA-256">SASL/SCRAM-SHA-256</option>
-                  <option value="SCRAM-SHA-512">SASL/SCRAM-SHA-512</option>
-                </select>
-              </label>
-              <label className="dialog__field">
-                <span className="dialog__label">Username</span>
-                <input
-                  className="dialog__input"
-                  value={saslUsername}
-                  onChange={(e) => {
-                    setSaslUsername(e.target.value);
-                    clearTestResult();
-                  }}
-                  spellCheck={false}
-                  autoComplete="off"
-                  required
-                />
-              </label>
-              <label className="dialog__field">
-                <span className="dialog__label">
-                  Password
-                  {savedSaslPasswordHint && saslPassword === "" ? (
-                    <span className="dialog__hint-inline">not stored in profile — re-enter</span>
+          <div className="dialog__section-title">Capture mode</div>
+          <div className="dialog__profile-row">
+            <label className="dialog__check" style={{ marginRight: "1rem" }}>
+              <input
+                type="radio"
+                name="capture-mode"
+                value="proxy"
+                checked={captureMode === "proxy"}
+                onChange={() => {
+                  setCaptureMode("proxy");
+                  setValidationError(null);
+                }}
+              />
+              <span>
+                <strong>Proxy</strong> — point your client at a Kapture listener; full SASL / TLS /
+                record decoding.
+              </span>
+            </label>
+            <label className="dialog__check">
+              <input
+                type="radio"
+                name="capture-mode"
+                value="passive"
+                checked={captureMode === "passive"}
+                onChange={() => {
+                  setCaptureMode("passive");
+                  setValidationError(null);
+                }}
+              />
+              <span>
+                <strong>Passive</strong> — sniff packets on a NIC; client doesn&apos;t move.
+                Plaintext only (no TLS).
+              </span>
+            </label>
+          </div>
+        </div>
+        {captureMode === "passive" ? (
+          <div className="dialog__section">
+            <div className="dialog__section-title">Passive capture</div>
+            <label className="dialog__field">
+              <span className="dialog__label">Network interface</span>
+              <select
+                className="dialog__input"
+                value={selectedInterface}
+                onChange={(e) => {
+                  setSelectedInterface(e.target.value);
+                }}
+                required
+              >
+                <option value="">— Select interface —</option>
+                {interfaces.map((iface) => {
+                  const ipHint = iface.ips.length > 0 ? ` — ${iface.ips.join(", ")}` : "";
+                  const loopHint = iface.isLoopback ? " (loopback)" : "";
+                  const upHint = iface.isUp ? "" : " (down)";
+                  return (
+                    <option key={iface.name} value={iface.name}>
+                      {iface.name}
+                      {loopHint}
+                      {upHint}
+                      {ipHint}
+                    </option>
+                  );
+                })}
+              </select>
+              <span className="dialog__hint">
+                Loopback (lo0 / lo) is the right pick when the broker and the client run on this
+                machine.{" "}
+                {IS_MACOS ? null : (
+                  <>
+                    On Linux, run{" "}
+                    <code>sudo setcap cap_net_raw,cap_net_admin=eip &lt;kapture-binary&gt;</code>{" "}
+                    once.
+                  </>
+                )}
+              </span>
+            </label>
+            {IS_MACOS ? (
+              <div className="dialog__field">
+                <span className="dialog__label">macOS permission</span>
+                <div className="dialog__profile-row">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      void grantBpfAccess();
+                    }}
+                    disabled={grantBusy || pending}
+                    title="Pop the macOS admin prompt to chmod /dev/bpf*"
+                  >
+                    {grantBusy ? "Waiting for password…" : "Grant capture permission"}
+                  </button>
+                  {grantNotice !== null ? (
+                    <span
+                      className={
+                        grantNotice.startsWith("✓")
+                          ? "dialog__test-result dialog__test-result--ok"
+                          : "dialog__hint-inline"
+                      }
+                    >
+                      {grantNotice}
+                    </span>
                   ) : null}
+                </div>
+                <span className="dialog__hint">
+                  Packet capture needs read access to <code>/dev/bpf*</code>. Clicking Grant pops
+                  the macOS admin prompt (Touch ID where available) and runs{" "}
+                  <code>chmod 666 /dev/bpf*</code> as root (BPF is opened O_RDWR, so 644 isn&apos;t
+                  enough). <strong>Heads-up:</strong> macOS recreates those devices on every boot,
+                  so you&apos;ll need to grant again after each reboot. While granted, <em>any</em>{" "}
+                  process on this Mac can read packets from <code>/dev/bpf*</code> — narrow but
+                  real.
                 </span>
-                <input
-                  type="password"
-                  className="dialog__input"
-                  value={saslPassword}
-                  onChange={(e) => {
-                    setSaslPassword(e.target.value);
-                    if (savedSaslPasswordHint) {
-                      setSavedSaslPasswordHint(false);
-                    }
-                    clearTestResult();
-                  }}
-                  autoComplete="off"
-                  required
-                />
-              </label>
-            </>
-          ) : null}
-        </div>
-        <details
-          className="dialog__section dialog__section--collapsible"
-          // Auto-expand when the loaded profile already carries an
-          // SR URL — otherwise users would never see the value
-          // they configured.
-          open={registryUrl !== ""}
-        >
-          <summary className="dialog__section-title">Schema Registry (optional)</summary>
-          <label className="dialog__field">
-            <span className="dialog__label">URL</span>
-            <input
-              className="dialog__input"
-              type="text"
-              value={registryUrl}
-              onChange={(e) => {
-                setRegistryUrl(e.target.value);
-                clearTestResult();
-              }}
-              placeholder="http://localhost:18081"
-              spellCheck={false}
-              autoComplete="off"
-            />
-            <span className="dialog__hint">
-              Confluent-style HTTP(S) endpoint. Leave empty to skip schema name resolution; messages
-              will still surface their schema id.
-            </span>
-          </label>
-        </details>
-        <div className="dialog__section">
-          <div className="dialog__section-title">Local</div>
-          <label className="dialog__field">
-            <span className="dialog__label">Listen port (127.0.0.1)</span>
-            <input
-              className="dialog__input"
-              type="number"
-              value={listenPort}
-              onChange={(e) => {
-                setListenPort(Number(e.target.value));
-                clearTestResult();
-              }}
-              min={1}
-              max={65535}
-              required
-            />
-            <span className="dialog__hint">
-              Bound to 127.0.0.1 — only reachable from this machine.
-            </span>
-          </label>
-        </div>
+              </div>
+            ) : null}
+            <label className="dialog__field">
+              <span className="dialog__label">
+                Target host <span className="dialog__hint-inline">optional</span>
+              </span>
+              <input
+                className="dialog__input"
+                value={passiveTargetHost}
+                onChange={(e) => {
+                  setPassiveTargetHost(e.target.value);
+                }}
+                placeholder="leave empty to capture every flow on the port"
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </label>
+            <label className="dialog__field">
+              <span className="dialog__label">Target port</span>
+              <input
+                className="dialog__input"
+                type="number"
+                value={passiveTargetPort}
+                onChange={(e) => {
+                  setPassiveTargetPort(Number(e.target.value));
+                }}
+                min={1}
+                max={65535}
+                required
+              />
+              <span className="dialog__hint">
+                The capture will follow Metadata/FindCoordinator/DescribeCluster responses and start
+                watching every broker it learns about — even those on different ports/hosts.
+              </span>
+            </label>
+          </div>
+        ) : null}
+        {captureMode === "proxy" ? (
+          <>
+            <div className="dialog__profile-row">
+              <select
+                className="dialog__input"
+                value={selectedProfile}
+                onChange={(e) => {
+                  void applyProfile(e.target.value);
+                }}
+                disabled={profileBusy}
+              >
+                <option value="">— New proxy —</option>
+                {profiles.map((p) => (
+                  <option key={p.name} value={p.name}>
+                    {p.name} ({p.bootstrapServers})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  void deleteSelectedProfile();
+                }}
+                disabled={profileBusy || selectedProfile === ""}
+                title="Delete this profile"
+              >
+                Delete
+              </button>
+            </div>
+            {profileError !== null ? <p className="dialog__error">{profileError}</p> : null}
+          </>
+        ) : null}
+        {captureMode === "proxy" ? (
+          <div className="dialog__section">
+            <div className="dialog__section-title">Bootstrap</div>
+            <label className="dialog__field">
+              <span className="dialog__label">Bootstrap servers</span>
+              <input
+                className="dialog__input"
+                value={upstream}
+                onChange={(e) => {
+                  setUpstream(e.target.value);
+                  clearTestResult();
+                }}
+                placeholder="kafka.example.com:9092"
+                spellCheck={false}
+                autoComplete="off"
+                required
+              />
+            </label>
+            <label className="dialog__check">
+              <input
+                type="checkbox"
+                checked={useTls}
+                onChange={(e) => {
+                  setUseTls(e.target.checked);
+                  clearTestResult();
+                }}
+              />
+              <span>Bootstrap server uses TLS</span>
+            </label>
+            {useTls ? (
+              <>
+                <label className="dialog__field">
+                  <span className="dialog__label">
+                    CA certificate path (optional)
+                    <span className="dialog__hint-inline">empty = system roots</span>
+                  </span>
+                  <input
+                    className="dialog__input"
+                    value={tlsCaPath}
+                    onChange={(e) => {
+                      setTlsCaPath(e.target.value);
+                      clearTestResult();
+                    }}
+                    placeholder="/path/to/ca.pem"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </label>
+                <label className="dialog__check">
+                  <input
+                    type="checkbox"
+                    checked={tlsSkipHostname}
+                    onChange={(e) => {
+                      setTlsSkipHostname(e.target.checked);
+                      clearTestResult();
+                    }}
+                  />
+                  <span>Skip hostname verification</span>
+                </label>
+              </>
+            ) : null}
+            <label className="dialog__check">
+              <input
+                type="checkbox"
+                checked={useSasl}
+                onChange={(e) => {
+                  setUseSasl(e.target.checked);
+                  clearTestResult();
+                }}
+              />
+              <span>Bootstrap server requires SASL</span>
+            </label>
+            {useSasl ? (
+              <>
+                <label className="dialog__field">
+                  <span className="dialog__label">Mechanism</span>
+                  <select
+                    className="dialog__input"
+                    value={saslMechanism}
+                    onChange={(e) => {
+                      setSaslMechanism(e.target.value as SaslMechanism);
+                      clearTestResult();
+                    }}
+                  >
+                    <option value="PLAIN">SASL/PLAIN</option>
+                    <option value="SCRAM-SHA-256">SASL/SCRAM-SHA-256</option>
+                    <option value="SCRAM-SHA-512">SASL/SCRAM-SHA-512</option>
+                  </select>
+                </label>
+                <label className="dialog__field">
+                  <span className="dialog__label">Username</span>
+                  <input
+                    className="dialog__input"
+                    value={saslUsername}
+                    onChange={(e) => {
+                      setSaslUsername(e.target.value);
+                      clearTestResult();
+                    }}
+                    spellCheck={false}
+                    autoComplete="off"
+                    required
+                  />
+                </label>
+                <label className="dialog__field">
+                  <span className="dialog__label">
+                    Password
+                    {savedSaslPasswordHint && saslPassword === "" ? (
+                      <span className="dialog__hint-inline">not stored in profile — re-enter</span>
+                    ) : null}
+                  </span>
+                  <input
+                    type="password"
+                    className="dialog__input"
+                    value={saslPassword}
+                    onChange={(e) => {
+                      setSaslPassword(e.target.value);
+                      if (savedSaslPasswordHint) {
+                        setSavedSaslPasswordHint(false);
+                      }
+                      clearTestResult();
+                    }}
+                    autoComplete="off"
+                    required
+                  />
+                </label>
+              </>
+            ) : null}
+          </div>
+        ) : null}
+        {captureMode === "proxy" ? (
+          <details
+            className="dialog__section dialog__section--collapsible"
+            // Auto-expand when the loaded profile already carries an
+            // SR URL — otherwise users would never see the value
+            // they configured.
+            open={registryUrl !== ""}
+          >
+            <summary className="dialog__section-title">Schema Registry (optional)</summary>
+            <label className="dialog__field">
+              <span className="dialog__label">URL</span>
+              <input
+                className="dialog__input"
+                type="text"
+                value={registryUrl}
+                onChange={(e) => {
+                  setRegistryUrl(e.target.value);
+                  clearTestResult();
+                }}
+                placeholder="http://localhost:18081"
+                spellCheck={false}
+                autoComplete="off"
+              />
+              <span className="dialog__hint">
+                Confluent-style HTTP(S) endpoint. Leave empty to skip schema name resolution;
+                messages will still surface their schema id.
+              </span>
+            </label>
+          </details>
+        ) : null}
+        {captureMode === "proxy" ? (
+          <div className="dialog__section">
+            <div className="dialog__section-title">Local</div>
+            <label className="dialog__field">
+              <span className="dialog__label">Listen port (127.0.0.1)</span>
+              <input
+                className="dialog__input"
+                type="number"
+                value={listenPort}
+                onChange={(e) => {
+                  setListenPort(Number(e.target.value));
+                  clearTestResult();
+                }}
+                min={1}
+                max={65535}
+                required
+              />
+              <span className="dialog__hint">
+                Bound to 127.0.0.1 — only reachable from this machine.
+              </span>
+            </label>
+          </div>
+        ) : null}
         {validationError !== null ? <p className="dialog__error">{validationError}</p> : null}
-        {error !== null ? <p className="dialog__error">{error}</p> : null}
+        {error !== null ? (
+          <>
+            <p className="dialog__error">{error}</p>
+            {IS_MACOS &&
+            captureMode === "passive" &&
+            /permission|denied|bpf|No such file/i.test(error) ? (
+              <div className="dialog__profile-row">
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => {
+                    void grantBpfAccess();
+                  }}
+                  disabled={grantBusy}
+                >
+                  {grantBusy ? "Waiting for password…" : "Grant capture permission"}
+                </button>
+                <span className="dialog__hint-inline">
+                  Lasts until reboot. macOS will recreate <code>/dev/bpf*</code> on next boot.
+                </span>
+              </div>
+            ) : null}
+          </>
+        ) : null}
         <div className="dialog__actions">
-          {selectedProfile === "" ? (
+          {captureMode === "proxy" && selectedProfile === "" ? (
             // Only surfaced when starting from scratch (no profile
             // loaded). When an existing profile is loaded, edits are
             // auto-saved on Start — see the `submit()` handler.
@@ -747,19 +1044,29 @@ export function ConnectionDialog({
               Save profile…
             </button>
           ) : null}
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              void runTest();
-            }}
-            disabled={testing || pending || upstream.trim() === ""}
-            title="Connect, run handshake (TLS/SASL), exchange ApiVersions, then close. Doesn't start the proxy."
-          >
-            {testing ? "Testing…" : "Test"}
-          </button>
+          {captureMode === "proxy" ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                void runTest();
+              }}
+              disabled={testing || pending || upstream.trim() === ""}
+              title="Connect, run handshake (TLS/SASL), exchange ApiVersions, then close. Doesn't start the proxy."
+            >
+              {testing ? "Testing…" : "Test"}
+            </button>
+          ) : null}
           <button type="submit" className="btn btn--primary" disabled={pending}>
-            {pending ? "Starting…" : isEditing ? "Restart proxy" : "Start proxy"}
+            {pending
+              ? "Starting…"
+              : captureMode === "passive"
+                ? isEditing
+                  ? "Restart capture"
+                  : "Start capture"
+                : isEditing
+                  ? "Restart proxy"
+                  : "Start proxy"}
           </button>
         </div>
         {testResult !== null ? (

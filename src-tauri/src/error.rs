@@ -17,6 +17,9 @@ pub enum KaptureError {
     #[error("proxy: {0}")]
     Proxy(String),
 
+    #[error("passive: {0}")]
+    Passive(String),
+
     #[error("filter: {0}")]
     Filter(#[from] FilterError),
 

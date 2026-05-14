@@ -6,6 +6,8 @@ mod error;
 mod filter;
 mod mcp;
 mod message;
+mod passive;
+mod passive_capture;
 mod profile_commands;
 mod profiles;
 mod proto_decode;
@@ -102,6 +104,11 @@ pub fn run() {
             commands::test_proxy_upstream,
             commands::stop_proxy,
             commands::proxy_status,
+            commands::list_capture_interfaces,
+            commands::start_passive_capture,
+            commands::stop_passive_capture,
+            commands::passive_status,
+            commands::grant_bpf_access,
             commands::snapshot,
             commands::inspect_message_by_id,
             commands::proto_frames,

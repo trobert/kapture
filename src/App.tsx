@@ -524,19 +524,26 @@ function App(): JSX.Element {
 
   const handleDisconnect = (): void => {
     void (async () => {
+      // Stop both modes — only one is ever active, the other returns
+      // NotProxying and we swallow it. Cheaper than a discovery round-
+      // trip to figure out which one was running.
       try {
         await invoke("stop_proxy");
-      } catch (err) {
-        console.error("stop_proxy failed", err);
-      } finally {
-        setConnection(INITIAL_CONNECTION);
-        // Brokers tab is hidden when disconnected — fall back to messages
-        // so the user lands on a visible tab next time they connect.
-        setTab((current) => (current === "brokers" ? "messages" : current));
-        // Drop the stale snapshot so a quick reconnect doesn't flash the
-        // previous broker list before the next poll tick lands.
-        setProxyStatusSummary(null);
+      } catch {
+        /* not running in proxy mode */
       }
+      try {
+        await invoke("stop_passive_capture");
+      } catch {
+        /* not running in passive mode */
+      }
+      setConnection(INITIAL_CONNECTION);
+      // Brokers tab is hidden when disconnected — fall back to messages
+      // so the user lands on a visible tab next time they connect.
+      setTab((current) => (current === "brokers" ? "messages" : current));
+      // Drop the stale snapshot so a quick reconnect doesn't flash the
+      // previous broker list before the next poll tick lands.
+      setProxyStatusSummary(null);
     })();
   };
 
@@ -593,6 +600,9 @@ function App(): JSX.Element {
     if (connection.status === "error") {
       void invoke("stop_proxy").catch(() => {
         /* best-effort cleanup of zombie proxy slot */
+      });
+      void invoke("stop_passive_capture").catch(() => {
+        /* best-effort cleanup of zombie passive slot */
       });
       setConnection(INITIAL_CONNECTION);
     }

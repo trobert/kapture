@@ -308,6 +308,43 @@ export interface ProxyStatusSummary {
   brokerMappings: [[string, number], number][];
 }
 
+/**
+ * Network interface entry surfaced by `list_capture_interfaces`. Drives
+ * the dropdown in the Connection dialog's passive (proxyless) mode.
+ */
+export interface CaptureInterface {
+  name: string;
+  description: string;
+  isLoopback: boolean;
+  isUp: boolean;
+  ips: string[];
+}
+
+/** Result of `start_passive_capture`. */
+export interface PassiveStatus {
+  interface: string;
+  /** `[host, port]` pairs the capture is currently watching. */
+  watchedEndpoints: [string, number][];
+}
+
+/** Snapshot of the active passive capture (counterpart to `ProxyStatusSummary`). */
+export interface PassiveStatusSummary {
+  capturing: boolean;
+  interface: string | null;
+  watchedEndpoints: [string, number][];
+  activeFlows: number;
+}
+
+/** Capture-source mode the Connection dialog selects between. */
+export type CaptureMode = "proxy" | "passive";
+
+/** Result of `grant_bpf_access` (macOS only). */
+export interface GrantBpfAccessResult {
+  ok: boolean;
+  /** Empty on success; osascript error string on failure / cancel. */
+  message: string;
+}
+
 export interface ConnectionState {
   status: ConnectionStatus;
   /** Proxy upstream remembered locally so the edit dialog can prefill. */
