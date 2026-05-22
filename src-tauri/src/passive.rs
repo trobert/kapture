@@ -35,10 +35,10 @@ use crate::proxy_redact::{redact_sasl_authenticate_body, API_KEY_SASL_AUTHENTICA
 use crate::proxy_topic_ids::TopicIdMap;
 
 /// Max bytes we hold per direction in a flow's reassembly buffer
-/// before we drop the flow. 100 MiB is Kafka's `socket.request.max.bytes`
-/// ceiling; bigger than that means we either missed a packet or the
-/// peer is broken — either way, dropping recovers cleanly when the next
-/// connection opens.
+/// before we drop the flow. 100 MiB matches Kafka's default
+/// `socket.request.max.bytes`; operators raise it occasionally but
+/// bigger than that almost always means we missed a packet or the
+/// peer is broken — dropping recovers when the next connection opens.
 const FLOW_BUFFER_CAP: usize = 100 * 1024 * 1024;
 
 /// User-facing capture config. Resolved hostnames + the dynamically
@@ -120,14 +120,20 @@ impl PendingRequest {
 
 /// 4-tuple (`client_ip`, `client_port`, `broker_ip`, `broker_port`).
 /// We always orient the tuple so that `broker` is on the watched side,
-/// regardless of who initiated the TCP. This makes direction inference
-/// O(1) on every subsequent packet — no need to re-scan the watched set.
+/// regardless of who initiated the TCP. Normalising the tuple here
+/// lets later code key flows uniformly without re-checking which side
+/// is the broker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FlowKey {
-    pub client_ip: IpAddr,
-    pub client_port: u16,
-    pub broker_ip: IpAddr,
-    pub broker_port: u16,
+    // Fields are `pub(crate)` so the "broker_* is always the
+    // watched side" invariant can only be established by
+    // `WatchedSet::classify` (which orients the tuple correctly).
+    // External callers see the values but can't construct a
+    // mis-oriented `FlowKey`.
+    pub(crate) client_ip: IpAddr,
+    pub(crate) client_port: u16,
+    pub(crate) broker_ip: IpAddr,
+    pub(crate) broker_port: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,8 +166,9 @@ impl From<FlowDirection> for crate::passive_tls::TlsDir {
 }
 
 /// One reassembly buffer + last-seen TCP sequence number for a single
-/// direction. v1 ignores out-of-order segments: a gap drops the flow
-/// (the next connection re-opens it cleanly).
+/// direction. Forward gaps drop the flow (the next connection
+/// re-opens it cleanly); retransmits/overlaps are reconciled inline
+/// in `append_segment`.
 ///
 /// Two buffers per direction when TLS is active: `buffer` is the raw
 /// TCP byte stream (encrypted TLS records); `plaintext_buffer` is the
@@ -546,26 +553,12 @@ impl PassiveInner {
             }
         }
 
-        // Route TCP bytes through the right pipeline. For TLS, run the
-        // raw buffer through the decryptor and slice Kafka frames from
-        // the plaintext stream it emits; for plaintext, slice frames
-        // directly. `TlsNoKeys` is a no-op for frame slicing but we
-        // still keep the buffer growing so a future "key arrived
-        // mid-flow" retry could replay it (not implemented v1).
-        //
-        // `Unknown` is the pre-classification window — we MUST NOT
-        // slice frames here, or a fragmented `ClientHello` whose
-        // first 5 bytes (`0x16 0x03 0x03 LL LL`) decode as a ~369 MiB
-        // "Kafka length prefix" would trip the cap and silently kill
-        // the flow before the sniff ever ran.
+        // `Unknown` must NOT slice frames — a fragmented ClientHello
+        // (`0x16 0x03 0x03 LL LL`) would otherwise decode as a ~369
+        // MiB "Kafka length prefix" and trip the cap before the sniff
+        // ran. `TlsNoKeys` is the terminal "TLS observed, no keylog"
+        // state — frames silently dropped.
         let frames: Vec<Bytes> = match &mut flow.encryption {
-            // Two no-frames states share the same arm body but mean
-            // different things: `Unknown` is "wait for more bytes to
-            // classify"; `TlsNoKeys` is "TLS observed, no keylog, can
-            // never decode." Merging satisfies clippy's
-            // identical-arm-bodies lint; the semantic distinction is
-            // preserved by the earlier classification logic that
-            // routes each flow into the right terminal state.
             FlowEncryption::Unknown | FlowEncryption::TlsNoKeys => Vec::new(),
             FlowEncryption::Plaintext => {
                 let stream = dir.stream_in(flow);
@@ -822,7 +815,7 @@ fn append_segment(
 ) -> bool {
     if let Some(expected) = stream.expected_seq {
         if seq == expected {
-            // In-order.
+            // in-order; fall through to the append below
         } else if seq.wrapping_sub(expected) > 0 && seq.wrapping_sub(expected) < (1 << 30) {
             // Forward gap — we missed packets. Drop the flow; the next
             // connection will rebuild it cleanly.
@@ -860,7 +853,6 @@ fn append_segment(
             return true;
         }
     } else {
-        // First payload-bearing segment on this side. Anchor here.
         stream.expected_seq = Some(seq);
     }
     if stream.buffer.len() + payload.len() > FLOW_BUFFER_CAP {

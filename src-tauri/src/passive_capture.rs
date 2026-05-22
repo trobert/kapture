@@ -161,9 +161,7 @@ pub fn spawn_capture_thread(
                     Ok(frame) => {
                         handle_link_frame(&inner, frame);
                     }
-                    Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-                        // Idle interface — recheck stop flag.
-                    }
+                    Err(err) if err.kind() == io::ErrorKind::TimedOut => {}
                     Err(err) => {
                         warn!(interface = %iface_name, %err, "passive capture read failed");
                         std::thread::sleep(Duration::from_millis(50));
@@ -219,23 +217,11 @@ enum IpVersion {
     V6,
 }
 
-/// Pull the IP packet out of a link-layer frame. Returns the version
-/// it parsed and the IP payload slice.
-///
-/// On real Ethernet (every platform) the 14-byte header carries an
-/// ethertype telling us IPv4 vs IPv6.
-///
-/// On macOS lo0, pnet wraps the 4-byte `BSD NULL` loopback header into
-/// a fake Ethernet-shaped prefix — but its buffer-offset math
-/// (`(14-4).next_multiple_of(4)`) rounds up to **12**, not 10, so the
-/// IP packet actually lands at offset 12 in the returned slice, not
-/// 14. The ethertype field at [12..14] reads as the IP version + IHL
-/// byte (0x45xx for IPv4) instead of 0x0800. We can't rely on the
-/// ethertype field at all on loopback, so we fall through to scanning
-/// candidate payload offsets ({14, 12, 4, 0}) for a valid IP version
-/// nibble. Order matters: 14 is correct for real Ethernet (incl.
-/// Linux loopback), 12 is the macOS pnet loopback quirk, 4 is raw
-/// `BSD NULL`, 0 is for raw-IP datalinks.
+/// Pull the IP packet out of a link-layer frame. macOS lo0 is the
+/// odd one out: pnet's buffer-offset math puts the IP at offset 12,
+/// not 14, and the ethertype field reads as IP bytes. We use the
+/// ethertype when valid, otherwise scan offsets {14, 12, 4, 0} for
+/// a valid IP version nibble.
 fn extract_ip_payload(frame: &[u8]) -> Option<(IpVersion, &[u8])> {
     if frame.len() < LINK_HEADER_LEN {
         // Could still be a raw-IP datalink — try offset 0 only.

@@ -1,25 +1,9 @@
-//! Per-flow TLS 1.3 record decryptor for the passive capture path.
-//!
-//! TL;DR: peek the first byte of a new flow; if it's `0x16` (TLS
-//! Handshake content type) install a [`TlsState`] alongside the
-//! existing TCP-byte buffer. The state machine slices TLS records,
-//! parses `ClientHello`/`ServerHello` to learn `(client_random,
-//! cipher)`, looks the matching session up in [`KeylogStore`],
-//! derives traffic keys via `HKDF-Expand-Label`, and AEAD-decrypts
-//! subsequent `application_data` records. Plaintext payloads stream
-//! out to the caller, which feeds them into the existing Kafka frame
-//! slicer in `passive.rs`.
-//!
-//! Out of scope for v1:
-//! - TLS 1.2 (modern Kafka brokers default to 1.3).
-//! - 0-RTT / `early_data`.
-//! - Key updates mid-session.
-//! - Record-size limits / compression.
-//!
-//! Failure mode: on any decrypt error we mark the flow as
-//! `Aborted` and stop emitting plaintext. Subsequent records on the
-//! same flow are dropped silently — we never bubble a decrypt failure
-//! up into the capture loop.
+//! TLS 1.3 record decryptor for passive capture. Slices TLS records,
+//! parses the handshake plaintext for `(client_random, cipher)`,
+//! looks the matching session up in [`KeylogStore`], and AEAD-decrypts
+//! `application_data` records into plaintext for the Kafka frame
+//! slicer in `passive.rs`. Unsupported: TLS 1.2, 0-RTT, mid-session
+//! key updates.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -225,10 +209,12 @@ pub enum TlsDir {
 #[derive(Debug)]
 pub struct TlsState {
     keylog: Arc<KeylogStore>,
-    /// Filled in once the `ClientHello` is observed; needed to look
-    /// the session up in the keylog.
+    /// Set when we parse a `ClientHello` on c2s. Stays `None` for
+    /// flows that started mid-stream (no `ClientHello` observed) —
+    /// such flows never decrypt; they sit in `NoKeys` forever.
     client_random: Option<[u8; 32]>,
-    /// Filled in once the `ServerHello` is observed.
+    /// Set when we parse a `ServerHello` on s2c. Same mid-stream
+    /// caveat as `client_random`.
     suite: Option<AeadSuite>,
     /// Per-direction keys + sequence numbers.
     c2s: DirectionState,
@@ -313,7 +299,7 @@ impl TlsState {
                 return false;
             }
             if buf.len() < TLS_RECORD_HEADER_LEN + len {
-                break; // wait for more bytes
+                break;
             }
             let mut header = [0u8; 5];
             header.copy_from_slice(&buf[..5]);
@@ -711,15 +697,15 @@ impl TlsState {
         install_initial(
             &mut self.c2s,
             suite,
-            &secrets.client_traffic_secret_0,
-            &secrets.client_handshake_traffic_secret,
+            secrets.client_traffic_secret_0.as_deref(),
+            secrets.client_handshake_traffic_secret.as_deref(),
             "c2s",
         );
         install_initial(
             &mut self.s2c,
             suite,
-            &secrets.server_traffic_secret_0,
-            &secrets.server_handshake_traffic_secret,
+            secrets.server_traffic_secret_0.as_deref(),
+            secrets.server_handshake_traffic_secret.as_deref(),
             "s2c",
         );
     }
@@ -737,8 +723,8 @@ impl TlsState {
             return;
         };
         let (state, secret) = match dir {
-            TlsDir::ClientToServer => (&mut self.c2s, &secrets.client_traffic_secret_0),
-            TlsDir::ServerToClient => (&mut self.s2c, &secrets.server_traffic_secret_0),
+            TlsDir::ClientToServer => (&mut self.c2s, secrets.client_traffic_secret_0.as_deref()),
+            TlsDir::ServerToClient => (&mut self.s2c, secrets.server_traffic_secret_0.as_deref()),
         };
         // ONLY promote when we've seen Finished. Without that
         // signal, we'd be guessing at the key-rotation boundary
@@ -750,9 +736,7 @@ impl TlsState {
         else {
             return;
         };
-        if secret.is_empty() {
-            return;
-        }
+        let Some(secret) = secret else { return };
         if let Some(keys) = DirectionKeys::derive(suite, secret) {
             info!(?dir, "passive_tls: promoted Handshake → Application");
             *state = DirectionState::Application(keys);
@@ -887,35 +871,28 @@ fn contains_finished_message(plaintext: &[u8]) -> bool {
 fn install_initial(
     state: &mut DirectionState,
     suite: AeadSuite,
-    app_secret: &[u8],
-    handshake_secret: &[u8],
+    app_secret: Option<&[u8]>,
+    handshake_secret: Option<&[u8]>,
     dir_label: &'static str,
 ) {
     if !matches!(state, DirectionState::NoKeys) {
         return;
     }
     // We only follow flows where we saw the ClientHello (the TLS
-    // sniff requires content_type 0x16). Given that, the records
-    // we'll buffer are always the encrypted handshake flight first,
-    // then app records. Install **Handshake** keys when available
-    // and let the post-decrypt HANDSHAKE-typed signal in
-    // `decrypt_application` drive the Handshake → Application
-    // promotion via `try_promote_to_application`.
-    //
-    // The `app_secret`-only branch is a defensive fallback: if the
-    // keylog ONLY has app secrets (Handshake was somehow skipped or
-    // overwritten), at least install Application so we can attempt
-    // to decode post-Finished traffic.
-    if !handshake_secret.is_empty() {
-        if let Some(keys) = DirectionKeys::derive(suite, handshake_secret) {
+    // sniff requires content_type 0x16). The records we'll buffer
+    // are always the encrypted handshake flight first, then app
+    // records. Install Handshake when available; the post-decrypt
+    // Finished signal drives Handshake → Application later.
+    if let Some(secret) = handshake_secret {
+        if let Some(keys) = DirectionKeys::derive(suite, secret) {
             info!(dir = dir_label, suite = ?suite, "passive_tls: installed Handshake keys");
             *state = DirectionState::Handshake {
                 keys,
                 finished_seen: false,
             };
         }
-    } else if !app_secret.is_empty() {
-        if let Some(keys) = DirectionKeys::derive(suite, app_secret) {
+    } else if let Some(secret) = app_secret {
+        if let Some(keys) = DirectionKeys::derive(suite, secret) {
             info!(dir = dir_label, suite = ?suite, "passive_tls: installed Application keys (no handshake secret available)");
             *state = DirectionState::Application(keys);
         }
@@ -1092,11 +1069,11 @@ mod tests {
             // handshake keys) triggers the Handshake → Application
             // promotion, and we then decrypt the app record at app
             // seq=0.
-            server_handshake_traffic_secret: s2c_handshake.clone(),
-            server_traffic_secret_0: s2c_application.clone(),
-            client_handshake_traffic_secret: vec![0x33; secret_len],
-            client_traffic_secret_0: vec![0x44; secret_len],
-            client_random_legacy_master: Vec::new(),
+            server_handshake_traffic_secret: Some(s2c_handshake.clone()),
+            server_traffic_secret_0: Some(s2c_application.clone()),
+            client_handshake_traffic_secret: Some(vec![0x33; secret_len]),
+            client_traffic_secret_0: Some(vec![0x44; secret_len]),
+            client_random_legacy_master: None,
         };
 
         let store = Arc::new(KeylogStore::new());
@@ -1170,8 +1147,8 @@ mod tests {
         let client_random = [0xDDu8; 32];
         let s2c_handshake = vec![0x99; 32];
         let secrets = crate::keylog::SessionSecrets {
-            server_handshake_traffic_secret: s2c_handshake.clone(),
-            client_handshake_traffic_secret: vec![0x88; 32],
+            server_handshake_traffic_secret: Some(s2c_handshake.clone()),
+            client_handshake_traffic_secret: Some(vec![0x88; 32]),
             ..Default::default()
         };
         let store = Arc::new(KeylogStore::new());
@@ -1230,8 +1207,8 @@ mod tests {
         let suite = AeadSuite::Aes128GcmSha256;
         let client_random = [0xBBu8; 32];
         let secrets = crate::keylog::SessionSecrets {
-            server_traffic_secret_0: vec![0x55; 32],
-            client_traffic_secret_0: vec![0x66; 32],
+            server_traffic_secret_0: Some(vec![0x55; 32]),
+            client_traffic_secret_0: Some(vec![0x66; 32]),
             ..Default::default()
         };
         let store = Arc::new(KeylogStore::new());

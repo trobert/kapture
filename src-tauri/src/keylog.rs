@@ -1,23 +1,8 @@
-//! NSS-format `SSLKEYLOGFILE` reader.
-//!
-//! Each line is `<LABEL> <client_random_hex> <secret_hex>` — the
-//! same shape every TLS implementation that supports keylogging
-//! produces (Firefox, Chromium, `JDK 21+`, Node, Go's
-//! `tls.Config.KeyLogWriter`, `OpenSSL`'s `SSL_CTX_set_keylog_callback`).
-//!
-//! For TLS 1.3 we care about four labels per session:
-//! `CLIENT_HANDSHAKE_TRAFFIC_SECRET`, `SERVER_HANDSHAKE_TRAFFIC_SECRET`,
-//! `CLIENT_TRAFFIC_SECRET_0`, `SERVER_TRAFFIC_SECRET_0`. The first two
-//! decrypt the post-`ServerHello` flight (`EncryptedExtensions`,
-//! `Certificate`, `Finished`, …); the last two decrypt
-//! `application_data`.
-//! Kapture only needs the latter pair to read Kafka frames, but we
-//! also stash the handshake secrets so a future "decode handshake"
-//! feature has them available without a second tail pass.
-//!
-//! The file is tailed on a background thread — secrets added after
-//! the capture started (the typical case: client launched after
-//! Kapture) are picked up within a polling interval.
+//! NSS-format `SSLKEYLOGFILE` reader. Tails the file on a background
+//! thread and indexes `client_random → SessionSecrets`. Fires
+//! `on_ingest` callbacks after every successful line so
+//! `PassiveInner::drain_pending_flows` can push-drain TLS pending
+//! records the moment new secrets land.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -38,29 +23,27 @@ use tracing::{debug, info, warn};
 /// land decryptable.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// One TLS 1.3 session, keyed by `ClientHello.random` (32 bytes hex
-/// over the wire; stored here as raw bytes).
-/// Each field holds the raw secret bytes (32 or 48, depending on the
-/// negotiated hash). Empty `Vec` until the corresponding line lands.
+/// One TLS 1.3 session, keyed by `ClientHello.random`. Each slot is
+/// `Some(secret)` once the matching keylog line has landed. Using
+/// `Option` instead of an empty-`Vec` sentinel keeps "is this
+/// populated?" a literal question on the type rather than convention.
 #[derive(Debug, Default, Clone)]
 pub struct SessionSecrets {
-    pub client_handshake_traffic_secret: Vec<u8>,
-    pub server_handshake_traffic_secret: Vec<u8>,
-    pub client_traffic_secret_0: Vec<u8>,
-    pub server_traffic_secret_0: Vec<u8>,
+    pub client_handshake_traffic_secret: Option<Vec<u8>>,
+    pub server_handshake_traffic_secret: Option<Vec<u8>>,
+    pub client_traffic_secret_0: Option<Vec<u8>>,
+    pub server_traffic_secret_0: Option<Vec<u8>>,
     /// TLS 1.2 master secret. Stored for completeness even though
     /// the v1 decryptor only handles TLS 1.3.
-    pub client_random_legacy_master: Vec<u8>,
+    pub client_random_legacy_master: Option<Vec<u8>>,
 }
 
 impl SessionSecrets {
-    /// True once both application-traffic secrets are present — at
-    /// which point we can decrypt any Kafka frame riding on this
-    /// session's `application_data` records.
+    /// True once both application-traffic secrets are present.
     #[must_use]
     #[allow(dead_code)] // exposed for future per-session UI surfacing
-    pub fn has_application_secrets(&self) -> bool {
-        !self.client_traffic_secret_0.is_empty() && !self.server_traffic_secret_0.is_empty()
+    pub const fn has_application_secrets(&self) -> bool {
+        self.client_traffic_secret_0.is_some() && self.server_traffic_secret_0.is_some()
     }
 }
 
@@ -130,14 +113,20 @@ impl KeylogStore {
             let entry = guard.entry(line.client_random_hex).or_default();
             match line.label {
                 Label::ClientHandshakeTrafficSecret => {
-                    entry.client_handshake_traffic_secret = line.secret;
+                    entry.client_handshake_traffic_secret = Some(line.secret);
                 }
                 Label::ServerHandshakeTrafficSecret => {
-                    entry.server_handshake_traffic_secret = line.secret;
+                    entry.server_handshake_traffic_secret = Some(line.secret);
                 }
-                Label::ClientTrafficSecret0 => entry.client_traffic_secret_0 = line.secret,
-                Label::ServerTrafficSecret0 => entry.server_traffic_secret_0 = line.secret,
-                Label::ClientRandomLegacy => entry.client_random_legacy_master = line.secret,
+                Label::ClientTrafficSecret0 => {
+                    entry.client_traffic_secret_0 = Some(line.secret);
+                }
+                Label::ServerTrafficSecret0 => {
+                    entry.server_traffic_secret_0 = Some(line.secret);
+                }
+                Label::ClientRandomLegacy => {
+                    entry.client_random_legacy_master = Some(line.secret);
+                }
             }
         }
         let subscribers: Vec<OnIngestCallback> = self.on_ingest.lock().clone();
@@ -420,7 +409,7 @@ mod tests {
             secret: vec![4, 5, 6],
         });
         let s = store.get(&random_bytes).unwrap();
-        assert_eq!(s.client_traffic_secret_0, vec![4, 5, 6]);
+        assert_eq!(s.client_traffic_secret_0, Some(vec![4, 5, 6]));
     }
 
     #[test]
@@ -433,9 +422,9 @@ mod tests {
     fn has_application_secrets_requires_both_directions() {
         let mut s = SessionSecrets::default();
         assert!(!s.has_application_secrets());
-        s.client_traffic_secret_0 = vec![1];
+        s.client_traffic_secret_0 = Some(vec![1]);
         assert!(!s.has_application_secrets());
-        s.server_traffic_secret_0 = vec![1];
+        s.server_traffic_secret_0 = Some(vec![1]);
         assert!(s.has_application_secrets());
     }
 }
