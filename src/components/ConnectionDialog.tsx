@@ -826,7 +826,23 @@ export function ConnectionDialog({
                 &bull; <strong>Node / Go / OpenSSL-based</strong>:{" "}
                 <code>SSLKEYLOGFILE=/tmp/kafka-keys.log</code> in the env.
                 <br />
-                &bull; <strong>librdkafka</strong> (Python/Rust/C/.NET): not supported upstream.
+                &bull; <strong>librdkafka</strong> (Python/Rust/C/.NET): no native support, but on
+                Linux you can <code>LD_PRELOAD</code> a tiny shim that hooks <code>SSL_new</code>{" "}
+                and registers an OpenSSL keylog callback. Build Peter Wu&apos;s{" "}
+                <a
+                  href="https://git.lekensteyn.nl/peter/wireshark-notes/tree/src/sslkeylog.c"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  sslkeylog.c
+                </a>{" "}
+                with <code>gcc -shared -fPIC -o sslkeylog.so sslkeylog.c -ldl</code>, then run{" "}
+                <code>
+                  LD_PRELOAD=./sslkeylog.so SSLKEYLOGFILE=/tmp/kafka-keys.log &lt;your-app&gt;
+                </code>
+                . macOS: same idea via <code>DYLD_INSERT_LIBRARIES</code>, but SIP blocks it for
+                signed/notarized binaries (works for unsigned dev tooling). Windows: not practical.
+                Requires dynamically-linked OpenSSL.
                 <br />
                 The file is tailed live — secrets added after capture start are picked up within
                 ~250 ms.
