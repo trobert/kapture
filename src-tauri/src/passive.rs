@@ -138,6 +138,27 @@ pub enum FlowDirection {
     BrokerToClient,
 }
 
+impl FlowDirection {
+    /// Pick the per-direction reassembly buffer pair for this
+    /// direction. Avoids open-coding the same `match dir { … }` at
+    /// every call site in `ingest_segment`.
+    fn stream_in(self, flow: &mut Flow) -> &mut DirectionalStream {
+        match self {
+            Self::ClientToBroker => &mut flow.client_to_broker,
+            Self::BrokerToClient => &mut flow.broker_to_client,
+        }
+    }
+}
+
+impl From<FlowDirection> for crate::passive_tls::TlsDir {
+    fn from(d: FlowDirection) -> Self {
+        match d {
+            FlowDirection::ClientToBroker => Self::ClientToServer,
+            FlowDirection::BrokerToClient => Self::ServerToClient,
+        }
+    }
+}
+
 /// One reassembly buffer + last-seen TCP sequence number for a single
 /// direction. v1 ignores out-of-order segments: a gap drops the flow
 /// (the next connection re-opens it cleanly).
@@ -181,11 +202,11 @@ enum FlowEncryption {
 /// All state for one TCP flow.
 pub struct Flow {
     /// Full u64 counter, exposed to `extracted_to_captured` which keys
-    /// records by their originating proxy/passive connection.
+    /// records by their originating proxy/passive connection. The
+    /// i32 truncation used in `ProtoEvent` is derived on access via
+    /// [`Flow::conn_id_i32`] — keeping a second stored field invited
+    /// desync.
     conn_id_full: u64,
-    /// `conn_id_full` masked to the positive i32 range, mirroring the
-    /// proxy's `(corr_id, connection_id)` cross-tab pairing.
-    conn_id_i32: i32,
     /// Stamped on every emitted `ProtoEvent` so the Brokers tab keeps
     /// aggregating per-broker. For the proxy this is the local listener
     /// port; here we use the broker port directly.
@@ -204,10 +225,8 @@ pub struct Flow {
 
 impl Flow {
     fn new(conn_id_full: u64, broker_port: u16) -> Self {
-        let conn_id_i32 = i32::try_from(conn_id_full & 0x7FFF_FFFF).unwrap_or(i32::MAX);
         Self {
             conn_id_full,
-            conn_id_i32,
             local_port_hint: broker_port,
             client_to_broker: DirectionalStream::default(),
             broker_to_client: DirectionalStream::default(),
@@ -215,6 +234,13 @@ impl Flow {
             pending_produce: HashMap::new(),
             encryption: FlowEncryption::Unknown,
         }
+    }
+
+    /// `conn_id_full` masked to the positive i32 range. Mirrors the
+    /// proxy's `(corr_id, connection_id)` cross-tab pairing — same
+    /// truncation used in `proxy::build_proto_event`.
+    fn conn_id_i32(&self) -> i32 {
+        i32::try_from(self.conn_id_full & 0x7FFF_FFFF).unwrap_or(i32::MAX)
     }
 }
 
@@ -379,7 +405,7 @@ fn build_proto_event(dir: FlowDirection, flow: &mut Flow, frame: &[u8]) -> Proto
                 api_key: api_key_i32,
                 api_version: header.map_or(-1, |h| i32::from(h.api_version)),
                 corr_id: header.map_or(0, |h| h.corr_id),
-                connection_id: flow.conn_id_i32,
+                connection_id: flow.conn_id_i32(),
                 local_port: flow.local_port_hint,
                 payload_size,
                 rtt_ms: 0.0,
@@ -400,7 +426,7 @@ fn build_proto_event(dir: FlowDirection, flow: &mut Flow, frame: &[u8]) -> Proto
                 api_key: pending.map_or(-1, |p| i32::from(p.header.api_key)),
                 api_version: pending.map_or(-1, |p| i32::from(p.header.api_version)),
                 corr_id,
-                connection_id: flow.conn_id_i32,
+                connection_id: flow.conn_id_i32(),
                 local_port: flow.local_port_hint,
                 payload_size,
                 rtt_ms,
@@ -448,10 +474,15 @@ impl PassiveInner {
         next_conn_id: &AtomicU64,
         key: FlowKey,
     ) -> &'a mut Flow {
-        flows.entry(key).or_insert_with(|| {
+        let is_new = !flows.contains_key(&key);
+        let flow = flows.entry(key).or_insert_with(|| {
             let raw = next_conn_id.fetch_add(1, Ordering::Relaxed);
             Flow::new(raw, key.broker_port)
-        })
+        });
+        if is_new {
+            info!(?key, conn_id = flow.conn_id_full, "passive: new flow");
+        }
+        flow
     }
 
     /// Feed one TCP payload slice into the right side of the flow's
@@ -478,10 +509,7 @@ impl PassiveInner {
         }
         let mut flows = self.flows.lock();
         let flow = Self::ensure_flow(&mut flows, &self.next_conn_id, key);
-        let stream = match dir {
-            FlowDirection::ClientToBroker => &mut flow.client_to_broker,
-            FlowDirection::BrokerToClient => &mut flow.broker_to_client,
-        };
+        let stream = dir.stream_in(flow);
         if !append_segment(stream, seq, payload, key, dir) {
             flows.remove(&key);
             return;
@@ -498,6 +526,7 @@ impl PassiveInner {
                     || crate::passive_tls::looks_like_tls_handshake(&flow.broker_to_client.buffer);
             if is_tls {
                 if let Some(store) = self.keylog.as_ref() {
+                    info!(?key, "passive: TLS handshake detected, attaching decryptor");
                     flow.encryption = FlowEncryption::Tls(Box::new(
                         crate::passive_tls::TlsState::new(Arc::clone(store)),
                     ));
@@ -512,6 +541,7 @@ impl PassiveInner {
                 // We have enough bytes to be confident it's not TLS.
                 // Below 5 bytes we leave the encryption state Unknown
                 // and try again on the next segment.
+                info!(?key, "passive: flow classified as plaintext Kafka");
                 flow.encryption = FlowEncryption::Plaintext;
             }
         }
@@ -538,10 +568,7 @@ impl PassiveInner {
             // routes each flow into the right terminal state.
             FlowEncryption::Unknown | FlowEncryption::TlsNoKeys => Vec::new(),
             FlowEncryption::Plaintext => {
-                let stream = match dir {
-                    FlowDirection::ClientToBroker => &mut flow.client_to_broker,
-                    FlowDirection::BrokerToClient => &mut flow.broker_to_client,
-                };
+                let stream = dir.stream_in(flow);
                 match drain_frames(&mut stream.buffer) {
                     Ok(v) => v,
                     Err(err) => {
@@ -552,16 +579,30 @@ impl PassiveInner {
                 }
             }
             FlowEncryption::Tls(tls) => {
-                let tls_dir = match dir {
-                    FlowDirection::ClientToBroker => crate::passive_tls::TlsDir::ClientToServer,
-                    FlowDirection::BrokerToClient => crate::passive_tls::TlsDir::ServerToClient,
-                };
+                let tls_dir: crate::passive_tls::TlsDir = dir.into();
+                // Pick the stream from the two flow fields directly
+                // rather than `dir.stream_in(flow)` — `tls` already
+                // mut-borrows `flow.encryption`, so a whole-`flow`
+                // re-borrow via a helper trips the borrow checker.
+                // Field accesses on disjoint fields are fine.
                 let stream = match dir {
                     FlowDirection::ClientToBroker => &mut flow.client_to_broker,
                     FlowDirection::BrokerToClient => &mut flow.broker_to_client,
                 };
                 let alive = tls.ingest(tls_dir, &mut stream.buffer, &mut stream.plaintext_buffer);
                 if !alive {
+                    // Both directions aborted — drop the flow. The
+                    // next TCP segment on this 4-tuple will create a
+                    // fresh flow; if the wire is still TLS app-data
+                    // (`0x17 0x03 0x03 …`) the sniff will misclassify
+                    // it as Plaintext and `drain_frames` will trip
+                    // the 100 MiB cap with a "malformed frame" warn.
+                    // Logged loudly but unavoidable until we either
+                    // (a) memo the 4-tuple as "was TLS, don't
+                    // reclassify" or (b) widen the sniff to accept
+                    // mid-stream content types. Behaviour matches
+                    // `ad34f5f` and unblocks decoding for the common
+                    // case where Application keys decrypt successfully.
                     debug!(?key, ?dir, "passive: TLS session aborted, dropping flow");
                     flows.remove(&key);
                     return;
@@ -695,6 +736,76 @@ impl PassiveInner {
             watched.insert_advertised(host.to_owned(), port);
         }
         info!(host, port, "passive: tracking broker endpoint");
+    }
+
+    /// Called from the keylog watcher when new secrets land. Iterates
+    /// every TLS flow with pending buffered records and drains them
+    /// through the Kafka frame slicer. Push-based — no polling.
+    ///
+    /// We collect the keys up front so the long-lived `flows` mutex
+    /// isn't held across `dispatch_frame`, which calls into the
+    /// correlator + record sink and can do nontrivial work.
+    #[allow(clippy::significant_drop_tightening)]
+    pub fn drain_pending_flows(self: &Arc<Self>) {
+        let keys: Vec<FlowKey> = self.flows.lock().keys().copied().collect();
+        for key in keys {
+            // Per-flow work: install/upgrade keys, drain pending, slice
+            // Kafka frames. Hold the lock for the slicing-side then
+            // drop before dispatching. The two `flows.lock()` calls
+            // below are intentional — the slice-side guard expires so
+            // the dispatch-side guard can re-acquire cleanly.
+            let (frames_c2s, frames_s2c) = {
+                let mut flows_guard = self.flows.lock();
+                let Some(flow) = flows_guard.get_mut(&key) else {
+                    continue;
+                };
+                let FlowEncryption::Tls(tls) = &mut flow.encryption else {
+                    continue;
+                };
+                // Always attempt to decrypt both directions — the
+                // plaintext just accumulates in each side's
+                // `plaintext_buffer`.
+                let _ = tls.try_drain_pending(
+                    crate::passive_tls::TlsDir::ClientToServer,
+                    &mut flow.client_to_broker.plaintext_buffer,
+                );
+                let _ = tls.try_drain_pending(
+                    crate::passive_tls::TlsDir::ServerToClient,
+                    &mut flow.broker_to_client.plaintext_buffer,
+                );
+                // Slicing/dispatching is ordered: c2s frames go out
+                // first so request corr_ids populate the per-flow
+                // corr_map BEFORE any s2c response is dispatched.
+                // We HOLD s2c frame slicing until c2s has either
+                // promoted to Application (so requests can be
+                // decoded) or aborted (so we'll never get them).
+                // Without this, the server's app secret landing in
+                // the keylog ~2 ms before the client's would cause
+                // every response to dispatch as `UnknownResponse`.
+                let c2s_ready = tls.c2s_dispatch_ready();
+                let c2s =
+                    drain_frames(&mut flow.client_to_broker.plaintext_buffer).unwrap_or_default();
+                let s2c = if c2s_ready {
+                    drain_frames(&mut flow.broker_to_client.plaintext_buffer).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (c2s, s2c)
+            };
+            if frames_c2s.is_empty() && frames_s2c.is_empty() {
+                continue;
+            }
+            let mut flows_guard = self.flows.lock();
+            let Some(flow) = flows_guard.get_mut(&key) else {
+                continue;
+            };
+            for frame in frames_c2s {
+                self.dispatch_frame(flow, FlowDirection::ClientToBroker, &frame);
+            }
+            for frame in frames_s2c {
+                self.dispatch_frame(flow, FlowDirection::BrokerToClient, &frame);
+            }
+        }
     }
 }
 
@@ -838,8 +949,21 @@ impl PassiveHandle {
             record_sink,
             topic_ids: Arc::new(TopicIdMap::new()),
             next_conn_id: AtomicU64::new(1),
-            keylog: keylog_store,
+            keylog: keylog_store.clone(),
         });
+
+        // Push-based drain: the keylog watcher fires this callback
+        // after every successful line ingest. Held weak so a shutdown
+        // that drops the `PassiveHandle` can release `PassiveInner`
+        // without the keylog thread keeping it alive.
+        if let Some(store) = keylog_store {
+            let weak_inner = Arc::downgrade(&inner);
+            store.on_ingest(Arc::new(move || {
+                if let Some(inner) = weak_inner.upgrade() {
+                    inner.drain_pending_flows();
+                }
+            }));
+        }
 
         let thread = crate::passive_capture::spawn_capture_thread(Arc::clone(&inner), interface)?;
         info!(interface = %config.interface, "passive capture started");

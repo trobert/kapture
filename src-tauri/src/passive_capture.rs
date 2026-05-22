@@ -35,9 +35,10 @@ use crate::proxy_topic_ids::TopicIdMap;
 /// without burning a CPU on packet-less interfaces.
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Length of the link-layer header pnet hands us. Real Ethernet =
-/// 14 bytes; pnet's macOS loopback backend prepends 14 zero bytes too
-/// so the payload offset is uniform.
+/// Length of the link-layer header pnet hands us on a real Ethernet
+/// link. Loopback (macOS lo0) doesn't use this constant directly —
+/// pnet's BSD-NULL → fake-Ethernet padding ends up at offset **12**,
+/// not 14; see `extract_ip_payload` for the offset-scan fallback.
 const LINK_HEADER_LEN: usize = 14;
 
 /// Returned by [`list_interfaces`] — what the Connection dialog

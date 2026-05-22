@@ -64,15 +64,33 @@ impl SessionSecrets {
     }
 }
 
+/// Type alias for callbacks fired on every successful `ingest`. The
+/// passive capture's `PassiveInner` registers one to push-drain
+/// pending TLS records the moment new secrets land — no polling
+/// required.
+pub type OnIngestCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+
 /// Shared, append-only store of `client_random → SessionSecrets`.
 /// Both the tailer thread and the per-flow TLS decrypter read/write
 /// here under a single mutex; contention is minimal — keylog lines
 /// land once per session, lookups happen at handshake observation
 /// time and at every `application_data` record decrypt.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct KeylogStore {
     /// Lowercase-hex-encoded `client_random` → secrets.
     inner: Mutex<HashMap<String, SessionSecrets>>,
+    /// Callbacks fired every time `ingest` succeeds. The mutex is
+    /// only held briefly — the callback bodies run outside it.
+    on_ingest: Mutex<Vec<OnIngestCallback>>,
+}
+
+impl std::fmt::Debug for KeylogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeylogStore")
+            .field("sessions", &self.inner.lock().len())
+            .field("on_ingest_subscribers", &self.on_ingest.lock().len())
+            .finish()
+    }
 }
 
 impl KeylogStore {
@@ -90,24 +108,41 @@ impl KeylogStore {
         cloned
     }
 
+    /// Register a callback fired after every successful `ingest`.
+    /// Used by the passive capture to push-drain pending TLS records
+    /// the moment new secrets land. Multiple subscribers allowed.
+    pub fn on_ingest(&self, cb: OnIngestCallback) {
+        self.on_ingest.lock().push(cb);
+    }
+
     /// Ingest one parsed line. Idempotent: re-seeing the same line is
     /// a no-op (`HashMap` insert overwrites with the same value).
-    // `entry` borrows from `guard` for the duration of the match —
-    // we can't drop the guard earlier without breaking the borrow.
+    // The inner-store guard and the entry borrow live for the whole
+    // match — we can't shrink that scope without giving up the
+    // disjoint borrow. The post-ingest callback fire-out below runs
+    // outside the inner lock and outside the on_ingest lock
+    // (snapshot-then-iterate), which is the actually-important
+    // reentrancy property here.
     #[allow(clippy::significant_drop_tightening)]
     fn ingest(&self, line: ParsedLine) {
-        let mut guard = self.inner.lock();
-        let entry = guard.entry(line.client_random_hex).or_default();
-        match line.label {
-            Label::ClientHandshakeTrafficSecret => {
-                entry.client_handshake_traffic_secret = line.secret;
+        {
+            let mut guard = self.inner.lock();
+            let entry = guard.entry(line.client_random_hex).or_default();
+            match line.label {
+                Label::ClientHandshakeTrafficSecret => {
+                    entry.client_handshake_traffic_secret = line.secret;
+                }
+                Label::ServerHandshakeTrafficSecret => {
+                    entry.server_handshake_traffic_secret = line.secret;
+                }
+                Label::ClientTrafficSecret0 => entry.client_traffic_secret_0 = line.secret,
+                Label::ServerTrafficSecret0 => entry.server_traffic_secret_0 = line.secret,
+                Label::ClientRandomLegacy => entry.client_random_legacy_master = line.secret,
             }
-            Label::ServerHandshakeTrafficSecret => {
-                entry.server_handshake_traffic_secret = line.secret;
-            }
-            Label::ClientTrafficSecret0 => entry.client_traffic_secret_0 = line.secret,
-            Label::ServerTrafficSecret0 => entry.server_traffic_secret_0 = line.secret,
-            Label::ClientRandomLegacy => entry.client_random_legacy_master = line.secret,
+        }
+        let subscribers: Vec<OnIngestCallback> = self.on_ingest.lock().clone();
+        for cb in subscribers {
+            cb();
         }
     }
 
@@ -262,12 +297,10 @@ fn tail_loop(path: &Path, store: &Arc<KeylogStore>, stop: &Arc<AtomicBool>) {
     let mut file: Option<BufReader<File>> = None;
     let mut last_size: u64 = 0;
     let mut warned_missing = false;
-    loop {
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        // (Re)open if we don't have a handle yet, or if the file got
-        // truncated under our feet (size < last_size → user rotated).
+    while !stop.load(Ordering::Acquire) {
+        // (Re)open if we don't have a handle yet. Failure to open is
+        // logged once until the next successful open — the file
+        // typically lands once the user starts their client.
         if file.is_none() {
             match File::open(path) {
                 Ok(f) => {
@@ -281,32 +314,20 @@ fn tail_loop(path: &Path, store: &Arc<KeylogStore>, stop: &Arc<AtomicBool>) {
                         warn!(path = %path.display(), %err, "keylog: file not present yet — will retry");
                         warned_missing = true;
                     }
-                    std::thread::sleep(POLL_INTERVAL);
-                    continue;
+                    // Always sleep at the bottom — no `continue` here,
+                    // otherwise a sustained ENOENT loops at 100% CPU.
                 }
             }
         }
-        // Inner scope so `reader` (and its &mut borrow on `file`) is
-        // released before we potentially reassign `file = None` on
-        // error. Otherwise rustc rejects the assignment as conflicting
-        // with the live borrow.
-        let mut reopen = false;
-        {
-            // `file.as_mut().unwrap()` is unreachable in practice — the
-            // outer `if file.is_none()` block above either populated
-            // `file` or `continue`d the loop. Using a `let-else` here
-            // makes that invariant explicit without panicking on the
-            // impossible None.
-            let Some(reader) = file.as_mut() else {
-                continue;
-            };
+        // Phase 2: drain new lines if we have a handle. `reopen` is
+        // set on any error so we re-open next iteration.
+        if let Some(reader) = file.as_mut() {
             // Detect rotation/truncation.
             let cur_size = reader.get_mut().metadata().map_or(last_size, |m| m.len());
-            if cur_size < last_size {
+            let mut reopen = cur_size < last_size;
+            if reopen {
                 debug!("keylog: file shrank, reopening");
-                reopen = true;
-            }
-            if !reopen {
+            } else {
                 let mut buf = String::new();
                 let mut read_any = false;
                 loop {
@@ -321,6 +342,11 @@ fn tail_loop(path: &Path, store: &Arc<KeylogStore>, stop: &Arc<AtomicBool>) {
                             }
                         }
                         Err(err) => {
+                            // Persistent read failure (EIO on a flaky
+                            // FUSE / network mount, permissions flip,
+                            // etc.) — reopen + crucially **still sleep
+                            // below**. Without the unconditional sleep
+                            // the loop spins at 100 % CPU.
                             warn!(%err, "keylog: read error, reopening");
                             reopen = true;
                             break;
@@ -333,11 +359,12 @@ fn tail_loop(path: &Path, store: &Arc<KeylogStore>, stop: &Arc<AtomicBool>) {
                     }
                 }
             }
+            if reopen {
+                file = None;
+            }
         }
-        if reopen {
-            file = None;
-            continue;
-        }
+        // Single sleep at the bottom — covers every code path
+        // (missing file, fresh open, normal read, rotation, error).
         std::thread::sleep(POLL_INTERVAL);
     }
     info!("passive: keylog watcher stopped");
