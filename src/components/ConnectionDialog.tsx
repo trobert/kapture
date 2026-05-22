@@ -85,6 +85,7 @@ export function ConnectionDialog({
   const [selectedInterface, setSelectedInterface] = useState<string>("");
   const [passiveTargetHost, setPassiveTargetHost] = useState<string>("");
   const [passiveTargetPort, setPassiveTargetPort] = useState<number>(DEFAULT_PASSIVE_PORT);
+  const [passiveKeylogPath, setPassiveKeylogPath] = useState<string>("");
   const interfacesLoadedRef = useRef(false);
 
   const [upstream, setUpstream] = useState(initial?.upstream ?? defaultUpstream);
@@ -478,10 +479,12 @@ export function ConnectionDialog({
     void (async () => {
       try {
         const hostTrimmed = passiveTargetHost.trim();
+        const keylogTrimmed = passiveKeylogPath.trim();
         const status = await invoke<PassiveStatus>("start_passive_capture", {
           interface: ifaceTrimmed,
           targetHost: hostTrimmed === "" ? null : hostTrimmed,
           targetPort: passiveTargetPort,
+          keylogPath: keylogTrimmed === "" ? null : keylogTrimmed,
         });
         // Synthesize a ProxyStatus shape so the rest of the UI can stay
         // mode-agnostic: TopBar pill, StatusBar, etc. all key off
@@ -671,8 +674,8 @@ export function ConnectionDialog({
                 }}
               />
               <span>
-                <strong>Passive</strong> — sniff packets on a NIC; client doesn&apos;t move.
-                Plaintext only (no TLS).
+                <strong>Passive</strong> — sniff packets on a NIC; client doesn&apos;t move. TLS 1.3
+                decrypted when an <code>SSLKEYLOGFILE</code> is provided.
               </span>
             </label>
           </div>
@@ -786,6 +789,47 @@ export function ConnectionDialog({
               <span className="dialog__hint">
                 The capture will follow Metadata/FindCoordinator/DescribeCluster responses and start
                 watching every broker it learns about — even those on different ports/hosts.
+              </span>
+            </label>
+            <label className="dialog__field">
+              <span className="dialog__label">
+                TLS keylog file <span className="dialog__hint-inline">optional</span>
+              </span>
+              <input
+                className="dialog__input"
+                value={passiveKeylogPath}
+                onChange={(e) => {
+                  setPassiveKeylogPath(e.target.value);
+                }}
+                placeholder="/tmp/kafka-keys.log"
+                spellCheck={false}
+                autoComplete="off"
+              />
+              <span className="dialog__hint">
+                Path to an NSS-format keylog the Kafka client appends to. Leave empty for
+                plaintext-only capture. How to set it per stack:
+                <br />
+                &bull; <strong>JVM (Kafka CLI, Java clients)</strong>: JSSE has no native NSS keylog
+                support, so use the{" "}
+                <a
+                  href="https://github.com/neykov/extract-tls-secrets"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  extract-tls-secrets
+                </a>{" "}
+                javaagent:{" "}
+                <code>
+                  KAFKA_OPTS=&quot;-javaagent:/path/extract-tls-secrets.jar=/tmp/kafka-keys.log&quot;
+                </code>
+                <br />
+                &bull; <strong>Node / Go / OpenSSL-based</strong>:{" "}
+                <code>SSLKEYLOGFILE=/tmp/kafka-keys.log</code> in the env.
+                <br />
+                &bull; <strong>librdkafka</strong> (Python/Rust/C/.NET): not supported upstream.
+                <br />
+                The file is tailed live — secrets added after capture start are picked up within
+                ~250 ms.
               </span>
             </label>
           </div>

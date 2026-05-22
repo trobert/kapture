@@ -72,6 +72,15 @@ webpki-roots = "0.26"
 # as the proxy. Pure-Rust on macOS/Linux (raw sockets / BPF); pulls in
 # WinPcap/Npcap on Windows.
 pnet = "0.35"
+# Passive TLS decryption via SSLKEYLOGFILE. tls-parser handles
+# ClientHello/ServerHello extraction (proven inside Suricata's TLS
+# module). hkdf + aes-gcm + chacha20poly1305 give us TLS 1.3 key
+# schedule (HKDF-Expand-Label) and the three standard AEAD ciphers.
+# sha2/hmac are already pulled in by SCRAM.
+tls-parser = "0.12"
+hkdf = "0.13"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
 
 [target."cfg(not(any(target_os = \"android\", target_os = \"ios\")))".dependencies]
 tauri-plugin-updater = "2"

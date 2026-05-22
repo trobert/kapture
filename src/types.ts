@@ -325,6 +325,8 @@ export interface PassiveStatus {
   interface: string;
   /** `[host, port]` pairs the capture is currently watching. */
   watchedEndpoints: [string, number][];
+  /** Echoed back from the backend so the UI can confirm TLS decryption is armed. */
+  keylogPath: string | null;
 }
 
 /** Snapshot of the active passive capture (counterpart to `ProxyStatusSummary`). */
@@ -333,6 +335,9 @@ export interface PassiveStatusSummary {
   interface: string | null;
   watchedEndpoints: [string, number][];
   activeFlows: number;
+  keylogPath: string | null;
+  /** Sessions known from the keylog file (live counter). */
+  keylogSessions: number;
 }
 
 /** Capture-source mode the Connection dialog selects between. */

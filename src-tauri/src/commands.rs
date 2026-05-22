@@ -658,6 +658,10 @@ pub async fn grant_bpf_access() -> Result<GrantBpfAccessResult> {
 pub struct PassiveStatus {
     pub interface: String,
     pub watched_endpoints: Vec<(String, u16)>,
+    /// Echo of the keylog file path the user configured (if any), so
+    /// the dialog can confirm "yes, we're decrypting TLS via this file"
+    /// without a second round-trip.
+    pub keylog_path: Option<String>,
 }
 
 /// Start passive (proxyless) capture on `interface`, watching either a
@@ -671,6 +675,7 @@ pub async fn start_passive_capture(
     interface: String,
     target_host: Option<String>,
     target_port: u16,
+    keylog_path: Option<String>,
 ) -> Result<PassiveStatus> {
     // Same teardown order as start_proxy_impl: shut down whatever is
     // running so the new session starts clean.
@@ -707,6 +712,12 @@ pub async fn start_passive_capture(
     if let Some(host) = host_trimmed {
         if !host.is_empty() {
             config = config.with_target(host, target_port);
+        }
+    }
+    let keylog_trimmed = empty_to_none(keylog_path).map(|p| p.trim().to_owned());
+    if let Some(p) = keylog_trimmed {
+        if !p.is_empty() {
+            config = config.with_keylog(std::path::PathBuf::from(p));
         }
     }
 
@@ -772,6 +783,7 @@ pub async fn start_passive_capture(
     Ok(PassiveStatus {
         interface: summary.interface,
         watched_endpoints: summary.watched_endpoints,
+        keylog_path: summary.keylog_path,
     })
 }
 
@@ -793,6 +805,13 @@ pub struct PassiveStatusSummary {
     pub interface: Option<String>,
     pub watched_endpoints: Vec<(String, u16)>,
     pub active_flows: usize,
+    /// Path of the active `SSLKEYLOGFILE`. `None` when TLS decryption
+    /// is disabled.
+    pub keylog_path: Option<String>,
+    /// Sessions currently known from the keylog. Live counter — the
+    /// UI polls this so the user can see a freshly-launched client
+    /// "land" on the watcher.
+    pub keylog_sessions: usize,
 }
 
 /// Snapshot of the active passive capture. Mirrors `proxy_status`.
@@ -804,12 +823,16 @@ pub fn passive_status(state: State<'_, AppState>) -> PassiveStatusSummary {
             interface: None,
             watched_endpoints: Vec::new(),
             active_flows: 0,
+            keylog_path: None,
+            keylog_sessions: 0,
         },
         |s| PassiveStatusSummary {
             capturing: true,
             interface: Some(s.interface),
             watched_endpoints: s.watched_endpoints,
             active_flows: s.active_flows,
+            keylog_path: s.keylog_path,
+            keylog_sessions: s.keylog_sessions,
         },
     )
 }

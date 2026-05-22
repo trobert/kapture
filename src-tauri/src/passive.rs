@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::correlator::ProtoCorrelator;
 use crate::message::CapturedMessage;
@@ -55,6 +55,11 @@ pub struct PassiveConfig {
     /// Fallback port when `initial_target` is `None`. Common value is
     /// `9092`; the UI defaults to it.
     pub default_port: u16,
+    /// Optional `SSLKEYLOGFILE`-style keylog file path. When present,
+    /// flows that start with a TLS handshake are decrypted using the
+    /// matching session secrets; when absent, TLS flows are dropped
+    /// (we never try to interpret encrypted bytes as Kafka frames).
+    pub keylog_path: Option<std::path::PathBuf>,
 }
 
 impl PassiveConfig {
@@ -64,12 +69,19 @@ impl PassiveConfig {
             interface,
             initial_target: None,
             default_port,
+            keylog_path: None,
         }
     }
 
     #[must_use]
     pub fn with_target(mut self, host: String, port: u16) -> Self {
         self.initial_target = Some((host, port));
+        self
+    }
+
+    #[must_use]
+    pub fn with_keylog(mut self, path: std::path::PathBuf) -> Self {
+        self.keylog_path = Some(path);
         self
     }
 }
@@ -82,6 +94,15 @@ pub struct PassiveSummary {
     /// Stable order (sorted) so the UI doesn't reshuffle each poll.
     pub watched_endpoints: Vec<(String, u16)>,
     pub active_flows: usize,
+    /// `Some(path)` when the user pointed us at an SSLKEYLOGFILE for
+    /// TLS decryption. `None` means TLS flows pass through opaquely.
+    pub keylog_path: Option<String>,
+    /// Number of TLS sessions known from the keylog. Reflects what
+    /// the keylog watcher has read; only weakly correlated with the
+    /// number of TLS flows we're actually decrypting (a flow might
+    /// have started before the keylog line landed, or its secrets
+    /// might never be written).
+    pub keylog_sessions: usize,
 }
 
 /// One in-flight request awaiting its matching response, per flow.
@@ -120,6 +141,11 @@ pub enum FlowDirection {
 /// One reassembly buffer + last-seen TCP sequence number for a single
 /// direction. v1 ignores out-of-order segments: a gap drops the flow
 /// (the next connection re-opens it cleanly).
+///
+/// Two buffers per direction when TLS is active: `buffer` is the raw
+/// TCP byte stream (encrypted TLS records); `plaintext_buffer` is the
+/// post-decrypt stream that the Kafka frame slicer reads from. For
+/// plaintext flows, `plaintext_buffer` is unused.
 #[derive(Debug, Default)]
 struct DirectionalStream {
     /// Next expected absolute TCP sequence number. `None` until the
@@ -127,9 +153,29 @@ struct DirectionalStream {
     /// reassembler. SYN/FIN-only segments don't advance the anchor.
     expected_seq: Option<u32>,
     buffer: BytesMut,
+    /// Plaintext bytes the TLS decryptor has emitted on this side.
+    /// Empty for non-TLS flows.
+    plaintext_buffer: BytesMut,
     /// Set once we've already complained about a gap on this side, so a
     /// noisy flow doesn't drown the log.
     gap_logged: bool,
+}
+
+/// Whether a flow carries plaintext Kafka, TLS that we can decrypt, or
+/// TLS we've given up on.
+#[derive(Debug, Default)]
+enum FlowEncryption {
+    /// First byte not yet observed — decide on first non-empty payload.
+    #[default]
+    Unknown,
+    /// Plaintext flow — bytes feed the Kafka slicer directly.
+    Plaintext,
+    /// TLS handshake detected; decryption state held inline. May be
+    /// pre-keys (waiting on keylog), post-keys (active), or aborted.
+    Tls(Box<crate::passive_tls::TlsState>),
+    /// First byte looked like TLS but we have no keylog configured —
+    /// flow is dead weight, payload is silently dropped.
+    TlsNoKeys,
 }
 
 /// All state for one TCP flow.
@@ -153,6 +199,7 @@ pub struct Flow {
     /// that comment for why Produce records are buffered until the
     /// matching response lands.
     pending_produce: HashMap<i32, Vec<(CapturedMessage, i32, usize)>>,
+    encryption: FlowEncryption,
 }
 
 impl Flow {
@@ -166,6 +213,7 @@ impl Flow {
             broker_to_client: DirectionalStream::default(),
             corr_map: HashMap::new(),
             pending_produce: HashMap::new(),
+            encryption: FlowEncryption::Unknown,
         }
     }
 }
@@ -245,6 +293,20 @@ impl WatchedSet {
         let mut out: Vec<(String, u16)> = self.advertised.iter().cloned().collect();
         out.sort();
         out
+    }
+}
+
+/// Pop every complete frame currently sitting in `buf` and return them
+/// in order. Errors on a single bad frame so the caller can drop the
+/// flow — keeps `ingest_segment` straight-line.
+fn drain_frames(buf: &mut BytesMut) -> io::Result<Vec<Bytes>> {
+    let mut frames: Vec<Bytes> = Vec::new();
+    loop {
+        match try_pop_frame(buf) {
+            Ok(Some(frame)) => frames.push(frame),
+            Ok(None) => return Ok(frames),
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -353,6 +415,9 @@ pub struct PassiveInner {
     /// `u64 → i32` the same way the proxy does, for the
     /// `(corr_id, connection_id)` cross-tab key.
     pub next_conn_id: AtomicU64,
+    /// Active SSLKEYLOGFILE watcher. `None` when the user didn't
+    /// configure one; TLS flows are then silently dropped.
+    pub keylog: Option<Arc<crate::keylog::KeylogStore>>,
 }
 
 impl std::fmt::Debug for PassiveInner {
@@ -412,26 +477,84 @@ impl PassiveInner {
             flows.remove(&key);
             return;
         }
-        // Drain frames. Each frame may invalidate the &mut Flow if we
-        // need to mutate `flows`, so we pop frames first into a vec,
-        // then process them outside the borrow on `stream`.
-        let mut frames: Vec<Bytes> = Vec::new();
-        loop {
-            match try_pop_frame(&mut stream.buffer) {
-                Ok(Some(frame)) => frames.push(frame),
-                Ok(None) => break,
-                Err(err) => {
-                    warn!(?key, ?dir, %err, "passive: malformed frame, dropping flow");
+        // First-byte sniff: decide on the encryption flavour of this
+        // flow the moment we have something to look at. Once decided,
+        // it sticks for the flow's lifetime. We probe whichever side
+        // first carried bytes — typically the client (request) side,
+        // but the broker may speak first on some non-Kafka protocols
+        // we'd reject downstream anyway.
+        if matches!(flow.encryption, FlowEncryption::Unknown) {
+            let is_tls =
+                crate::passive_tls::looks_like_tls_handshake(&flow.client_to_broker.buffer)
+                    || crate::passive_tls::looks_like_tls_handshake(&flow.broker_to_client.buffer);
+            if is_tls {
+                if let Some(store) = self.keylog.as_ref() {
+                    flow.encryption = FlowEncryption::Tls(Box::new(
+                        crate::passive_tls::TlsState::new(Arc::clone(store)),
+                    ));
+                } else {
+                    debug!(
+                        ?key,
+                        "passive: TLS flow but no keylog configured — dropping"
+                    );
+                    flow.encryption = FlowEncryption::TlsNoKeys;
+                }
+            } else if flow.client_to_broker.buffer.len() + flow.broker_to_client.buffer.len() >= 5 {
+                // We have enough bytes to be confident it's not TLS.
+                // Below 5 bytes we leave the encryption state Unknown
+                // and try again on the next segment.
+                flow.encryption = FlowEncryption::Plaintext;
+            }
+        }
+
+        // Route TCP bytes through the right pipeline. For TLS, run the
+        // raw buffer through the decryptor and slice Kafka frames from
+        // the plaintext stream it emits; for plaintext, slice frames
+        // directly. `TlsNoKeys` is a no-op for frame slicing but we
+        // still keep the buffer growing so a future "key arrived
+        // mid-flow" retry could replay it (not implemented v1).
+        let frames: Vec<Bytes> = match &mut flow.encryption {
+            FlowEncryption::Plaintext | FlowEncryption::Unknown => {
+                let stream = match dir {
+                    FlowDirection::ClientToBroker => &mut flow.client_to_broker,
+                    FlowDirection::BrokerToClient => &mut flow.broker_to_client,
+                };
+                match drain_frames(&mut stream.buffer) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!(?key, ?dir, %err, "passive: malformed frame, dropping flow");
+                        flows.remove(&key);
+                        return;
+                    }
+                }
+            }
+            FlowEncryption::Tls(tls) => {
+                let tls_dir = match dir {
+                    FlowDirection::ClientToBroker => crate::passive_tls::TlsDir::ClientToServer,
+                    FlowDirection::BrokerToClient => crate::passive_tls::TlsDir::ServerToClient,
+                };
+                let stream = match dir {
+                    FlowDirection::ClientToBroker => &mut flow.client_to_broker,
+                    FlowDirection::BrokerToClient => &mut flow.broker_to_client,
+                };
+                let alive = tls.ingest(tls_dir, &mut stream.buffer, &mut stream.plaintext_buffer);
+                if !alive {
+                    debug!(?key, ?dir, "passive: TLS session aborted, dropping flow");
                     flows.remove(&key);
                     return;
                 }
+                match drain_frames(&mut stream.plaintext_buffer) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!(?key, ?dir, %err, "passive: malformed frame (post-decrypt), dropping flow");
+                        flows.remove(&key);
+                        return;
+                    }
+                }
             }
-        }
-        // Reborrow flow as &mut after the borrow on stream is released.
-        // `ensure_flow` above just upserted this key; the only way it
-        // could be missing now is if a parallel `remove` raced us under
-        // the same lock — which can't happen. Bail silently rather
-        // than panicking.
+            FlowEncryption::TlsNoKeys => Vec::new(),
+        };
+
         let Some(flow) = flows.get_mut(&key) else {
             return;
         };
@@ -513,10 +636,13 @@ impl PassiveInner {
     pub fn summary(&self) -> PassiveSummary {
         let active_flows = self.flows.lock().len();
         let watched_endpoints = self.watched.lock().snapshot_advertised();
+        let keylog_sessions = self.keylog.as_ref().map_or(0, |k| k.session_count());
         PassiveSummary {
             interface: self.interface_name.clone(),
             watched_endpoints,
             active_flows,
+            keylog_path: None, // populated by PassiveHandle::summary
+            keylog_sessions,
         }
     }
 
@@ -624,6 +750,10 @@ fn append_segment(
 pub struct PassiveHandle {
     inner: Arc<PassiveInner>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// `Some` only when the user passed an `SSLKEYLOGFILE` path; the
+    /// watcher's lifetime is tied to the handle so dropping the
+    /// session tears down the tail thread too.
+    keylog_watcher: Mutex<Option<crate::keylog::KeylogWatcher>>,
 }
 
 impl std::fmt::Debug for PassiveHandle {
@@ -669,6 +799,14 @@ impl PassiveHandle {
             }
         }
 
+        // Start the keylog watcher first so any secrets the user
+        // pre-populated are read before the first flow lands.
+        let keylog_watcher = config
+            .keylog_path
+            .as_ref()
+            .map(|p| crate::keylog::KeylogWatcher::start(p.clone()));
+        let keylog_store = keylog_watcher.as_ref().map(|w| Arc::clone(&w.store));
+
         let inner = Arc::new(PassiveInner {
             stop: AtomicBool::new(false),
             interface_name: config.interface.clone(),
@@ -678,6 +816,7 @@ impl PassiveHandle {
             record_sink,
             topic_ids: Arc::new(TopicIdMap::new()),
             next_conn_id: AtomicU64::new(1),
+            keylog: keylog_store,
         });
 
         let thread = crate::passive_capture::spawn_capture_thread(Arc::clone(&inner), interface)?;
@@ -685,12 +824,19 @@ impl PassiveHandle {
         Ok(Self {
             inner,
             thread: Mutex::new(Some(thread)),
+            keylog_watcher: Mutex::new(keylog_watcher),
         })
     }
 
     #[must_use]
     pub fn summary(&self) -> PassiveSummary {
-        self.inner.summary()
+        let mut s = self.inner.summary();
+        s.keylog_path = self
+            .keylog_watcher
+            .lock()
+            .as_ref()
+            .map(|w| w.path.display().to_string());
+        s
     }
 
     pub fn stop(self) {
@@ -698,6 +844,10 @@ impl PassiveHandle {
         let taken = self.thread.lock().take();
         if let Some(t) = taken {
             let _ = t.join();
+        }
+        let watcher_taken = self.keylog_watcher.lock().take();
+        if let Some(w) = watcher_taken {
+            w.stop();
         }
         info!(interface = %self.inner.interface_name, "passive capture stopped");
     }
@@ -710,6 +860,7 @@ impl Drop for PassiveHandle {
         // thread will exit when the OS read times out and observes
         // the stop flag.
         let _ = self.thread.lock().take();
+        let _ = self.keylog_watcher.lock().take();
     }
 }
 
