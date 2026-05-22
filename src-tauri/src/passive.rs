@@ -316,13 +316,22 @@ fn drain_frames(buf: &mut BytesMut) -> io::Result<Vec<Bytes>> {
 /// downstream extractors (`extract_from_produce_request`, …) happy.
 ///
 /// Returns `None` when the buffer doesn't yet hold a complete frame.
-/// Returns `Err` when the announced length is impossible (> 100 MiB)
-/// — caller drops the flow.
+/// Returns `Err` when the announced length is impossible (zero, or
+/// above 100 MiB) — caller drops the flow. Zero-length is rejected
+/// because every real Kafka frame carries at least a 4-byte
+/// `corr_id`; seeing `len == 0` on the wire means stream desync
+/// (we've started decoding bytes that aren't a frame header).
 fn try_pop_frame(buf: &mut BytesMut) -> io::Result<Option<Bytes>> {
     if buf.len() < 4 {
         return Ok(None);
     }
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "zero-length Kafka frame on the wire",
+        ));
+    }
     if len > 100 * 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -513,8 +522,22 @@ impl PassiveInner {
         // directly. `TlsNoKeys` is a no-op for frame slicing but we
         // still keep the buffer growing so a future "key arrived
         // mid-flow" retry could replay it (not implemented v1).
+        //
+        // `Unknown` is the pre-classification window — we MUST NOT
+        // slice frames here, or a fragmented `ClientHello` whose
+        // first 5 bytes (`0x16 0x03 0x03 LL LL`) decode as a ~369 MiB
+        // "Kafka length prefix" would trip the cap and silently kill
+        // the flow before the sniff ever ran.
         let frames: Vec<Bytes> = match &mut flow.encryption {
-            FlowEncryption::Plaintext | FlowEncryption::Unknown => {
+            // Two no-frames states share the same arm body but mean
+            // different things: `Unknown` is "wait for more bytes to
+            // classify"; `TlsNoKeys` is "TLS observed, no keylog, can
+            // never decode." Merging satisfies clippy's
+            // identical-arm-bodies lint; the semantic distinction is
+            // preserved by the earlier classification logic that
+            // routes each flow into the right terminal state.
+            FlowEncryption::Unknown | FlowEncryption::TlsNoKeys => Vec::new(),
+            FlowEncryption::Plaintext => {
                 let stream = match dir {
                     FlowDirection::ClientToBroker => &mut flow.client_to_broker,
                     FlowDirection::BrokerToClient => &mut flow.broker_to_client,
@@ -552,7 +575,6 @@ impl PassiveInner {
                     }
                 }
             }
-            FlowEncryption::TlsNoKeys => Vec::new(),
         };
 
         let Some(flow) = flows.get_mut(&key) else {

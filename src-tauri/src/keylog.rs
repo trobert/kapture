@@ -117,6 +117,16 @@ impl KeylogStore {
     pub fn session_count(&self) -> usize {
         self.inner.lock().len()
     }
+
+    /// Test-only injection — bypasses the file tailer so callers in
+    /// other modules' `#[cfg(test)]` blocks can pre-populate a known
+    /// session without writing a temp file.
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, client_random: &[u8], secrets: SessionSecrets) {
+        self.inner
+            .lock()
+            .insert(hex::encode(client_random), secrets);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
