@@ -15,22 +15,17 @@ use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use sha2::{Sha256, Sha384};
+use tls_parser::nom::bytes::streaming::take;
+use tls_parser::nom::number::streaming::{be_u24, be_u8};
+use tls_parser::nom::{Err as NomErr, IResult};
 use tls_parser::{
-    parse_tls_handshake_msg_client_hello, parse_tls_handshake_msg_server_hello, TlsCipherSuiteID,
-    TlsMessageHandshake,
+    parse_tls_handshake_msg_client_hello, parse_tls_handshake_msg_server_hello,
+    parse_tls_raw_record, parse_tls_record_header, TlsCipherSuiteID, TlsHandshakeType,
+    TlsMessageHandshake, TlsRawRecord, TlsRecordType, TlsVersion,
 };
 use tracing::{debug, info, warn};
 
 use crate::keylog::{KeylogStore, SessionSecrets};
-
-/// TLS record header is fixed-shape: 1 byte content type, 2 bytes
-/// legacy version, 2 bytes length. Total = 5.
-const TLS_RECORD_HEADER_LEN: usize = 5;
-
-/// `application_data` content type (post-decrypt: this is what the
-/// real plaintext type byte ends up being for Kafka payloads).
-const TLS_CONTENT_TYPE_APPLICATION_DATA: u8 = 0x17;
-const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
 
 /// Cipher suites we know how to derive keys for. TLS 1.3 only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,7 +368,7 @@ impl DirectionFlow {
         }
     }
 
-    /// Decrypt one TLS record and dispatch its inner content:
+    /// Decrypt one TLS record and dispatch on its inner content type:
     /// `application_data` → append to `plaintext_out`; `handshake`
     /// containing Finished → transition to `AwaitingApplicationKeys`.
     /// On `NotReady` (no usable keys yet), the record is buffered
@@ -400,13 +395,13 @@ impl DirectionFlow {
         let Some(type_pos) = plaintext.iter().rposition(|&b| b != 0) else {
             return Ok(());
         };
-        let true_type = plaintext[type_pos];
+        let true_type = TlsRecordType(plaintext[type_pos]);
         let inner = &plaintext[..type_pos];
         match true_type {
-            TLS_CONTENT_TYPE_APPLICATION_DATA => {
+            TlsRecordType::ApplicationData => {
                 plaintext_out.extend_from_slice(inner);
             }
-            TLS_CONTENT_TYPE_HANDSHAKE if contains_finished_message(inner) => {
+            TlsRecordType::Handshake if contains_finished_message(inner) => {
                 self.mark_finished_seen();
             }
             _ => {}
@@ -502,27 +497,33 @@ impl TlsState {
             buf.clear();
             return true;
         }
-        while buf.len() >= TLS_RECORD_HEADER_LEN {
-            let content_type = buf[0];
-            let len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-            // Sanity: TLS record body capped at 2^14 + 256 (1.3 max).
-            if len > (1 << 14) + 256 {
-                warn!(
-                    content_type,
-                    len, "passive_tls: record length absurd, dropping flow"
-                );
-                return false;
-            }
-            if buf.len() < TLS_RECORD_HEADER_LEN + len {
-                break;
-            }
-            let mut header = [0u8; 5];
-            header.copy_from_slice(&buf[..5]);
-            let body = buf[TLS_RECORD_HEADER_LEN..TLS_RECORD_HEADER_LEN + len].to_vec();
-            buf.advance(TLS_RECORD_HEADER_LEN + len);
-            self.handle_record(dir, content_type, header, &body, plaintext_out);
-            if self.c2s.is_aborted() && self.s2c.is_aborted() {
-                return false;
+        loop {
+            match parse_tls_raw_record(buf) {
+                Ok((rest, record)) => {
+                    // 5-byte AEAD AAD (RFC 8446 §5.2). parse_tls_raw_record
+                    // already validated `buf.len() >= 5`.
+                    let mut header = [0u8; 5];
+                    header.copy_from_slice(&buf[..5]);
+                    self.handle_record(dir, &record, header, plaintext_out);
+                    let consumed = buf.len() - rest.len();
+                    buf.advance(consumed);
+                    if self.c2s.is_aborted() && self.s2c.is_aborted() {
+                        return false;
+                    }
+                }
+                Err(NomErr::Incomplete(_)) => break,
+                Err(NomErr::Error(e) | NomErr::Failure(e)) => {
+                    // Include the first 5 bytes as hex so the failing
+                    // record's content_type + length is recoverable
+                    // from the log without a pcap replay.
+                    let head = hex::encode(&buf[..buf.len().min(5)]);
+                    warn!(
+                        kind = ?e.code,
+                        head,
+                        "passive_tls: malformed TLS record, dropping flow"
+                    );
+                    return false;
+                }
             }
         }
         true
@@ -531,73 +532,50 @@ impl TlsState {
     fn handle_record(
         &mut self,
         dir: TlsDir,
-        content_type: u8,
+        record: &TlsRawRecord<'_>,
         header: [u8; 5],
-        body: &[u8],
         plaintext_out: &mut bytes::BytesMut,
     ) {
-        match content_type {
-            TLS_CONTENT_TYPE_HANDSHAKE => {
-                // Plaintext handshake records carry `ClientHello` /
-                // `ServerHello`. After `ServerHello` we're supposed
-                // to see encrypted handshake records (content_type =
-                // 0x16 but actually carry application_data on the
-                // wire — pnet sees those as 0x17. Handshake records
-                // here are only the pre-keys plaintext flight.)
-                self.parse_plaintext_handshake(dir, body);
+        match record.hdr.record_type {
+            TlsRecordType::Handshake => {
+                // Wire `Handshake` (0x16) only carries the pre-keys
+                // plaintext flight (ClientHello, ServerHello) — RFC
+                // 8446 §5.2 mandates outer type `ApplicationData`
+                // for every TLSCiphertext, so EE/Cert/CertVerify/
+                // Finished arrive through the `ApplicationData` path
+                // and recover their true type from the decrypted
+                // inner content type byte.
+                self.parse_plaintext_handshake(dir, record.data);
             }
-            TLS_CONTENT_TYPE_APPLICATION_DATA => {
-                self.decrypt_application(dir, header, body, plaintext_out);
+            TlsRecordType::ApplicationData => {
+                self.decrypt_application(dir, header, record.data, plaintext_out);
             }
-            // change_cipher_spec (TLS 1.3 middlebox-traversal noise),
-            // alert (0x15), and unknown content types all flow through
-            // here. We deliberately don't react to alerts; if a fatal
-            // alert is followed by a connection drop, our flow simply
-            // ends. Unknown types are silently dropped — defensive.
+            // ChangeCipherSpec (TLS 1.3 middlebox-traversal noise),
+            // Alert, and unknown content types all flow through here.
+            // We deliberately don't react to alerts; if a fatal alert
+            // is followed by a connection drop, our flow simply ends.
+            // Unknown types are silently dropped — defensive.
             _ => {}
         }
     }
 
     fn parse_plaintext_handshake(&mut self, dir: TlsDir, body: &[u8]) {
-        // body = HandshakeType(1) + length(3) + content
-        if body.len() < 4 {
+        let Ok((_, msg)) = parse_raw_handshake_message(body) else {
             return;
-        }
-        let hs_type = body[0];
-        let hs_len = (u32::from(body[1]) << 16) | (u32::from(body[2]) << 8) | u32::from(body[3]);
-        let total = 4 + hs_len as usize;
-        if body.len() < total {
-            return;
-        }
-        let content = &body[4..total];
-        match hs_type {
-            0x01 if dir == TlsDir::ClientToServer => {
-                match parse_tls_handshake_msg_client_hello(content) {
+        };
+        match msg.hdr.msg_type {
+            TlsHandshakeType::ClientHello if dir == TlsDir::ClientToServer => {
+                match parse_tls_handshake_msg_client_hello(msg.data) {
                     Ok((_, TlsMessageHandshake::ClientHello(ch))) if ch.random.len() == 32 => {
                         let mut r = [0u8; 32];
                         r.copy_from_slice(ch.random);
                         self.client_random = Some(r);
                     }
-                    other => {
-                        // Parse failure here is the kind of silence that
-                        // strands the whole flow — without `client_random`
-                        // we can never look up keys. Warn once per flow
-                        // (`hello_parse_warned` gates) so a user grepping
-                        // the log can see "TLS observed but never decoded".
-                        if !self.hello_parse_warned {
-                            let head = hex::encode(&content[..content.len().min(32)]);
-                            warn!(
-                                ?other,
-                                head,
-                                "passive_tls: ClientHello parse failed, flow will never decrypt"
-                            );
-                            self.hello_parse_warned = true;
-                        }
-                    }
+                    other => self.warn_hello_parse_failed_once("ClientHello", msg.data, &other),
                 }
             }
-            0x02 if dir == TlsDir::ServerToClient => {
-                match parse_tls_handshake_msg_server_hello(content) {
+            TlsHandshakeType::ServerHello if dir == TlsDir::ServerToClient => {
+                match parse_tls_handshake_msg_server_hello(msg.data) {
                     Ok((_, TlsMessageHandshake::ServerHello(sh))) => {
                         let suite = AeadSuite::from_id(sh.cipher);
                         if suite.is_none() {
@@ -614,17 +592,7 @@ impl TlsState {
                         // encrypted record).
                         self.try_install_keys();
                     }
-                    other => {
-                        if !self.hello_parse_warned {
-                            let head = hex::encode(&content[..content.len().min(32)]);
-                            warn!(
-                                ?other,
-                                head,
-                                "passive_tls: ServerHello parse failed, flow will never decrypt"
-                            );
-                            self.hello_parse_warned = true;
-                        }
-                    }
+                    other => self.warn_hello_parse_failed_once("ServerHello", msg.data, &other),
                 }
             }
             _ => {}
@@ -727,6 +695,30 @@ impl TlsState {
     /// transition is driven by `try_promote_to_application` from the
     /// post-Finished signal. The eager-promote path was the original
     /// critical bug.
+    /// Warn-once on a `ClientHello`/`ServerHello` parse failure. The
+    /// flow is stranded — without the parsed Hello we have no
+    /// `client_random`/`suite`, so we can never look up keys. One
+    /// log line per flow lifetime so a user grepping the log can
+    /// see "TLS observed but never decoded".
+    fn warn_hello_parse_failed_once(
+        &mut self,
+        kind: &'static str,
+        content: &[u8],
+        other: &impl std::fmt::Debug,
+    ) {
+        if self.hello_parse_warned {
+            return;
+        }
+        self.hello_parse_warned = true;
+        let head = hex::encode(&content[..content.len().min(32)]);
+        warn!(
+            kind,
+            ?other,
+            head,
+            "passive_tls: Hello parse failed, flow will never decrypt"
+        );
+    }
+
     fn try_install_keys(&mut self) {
         let Some(suite) = self.suite else { return };
         let Some(random) = self.client_random else {
@@ -840,42 +832,63 @@ impl TlsState {
 /// message (`handshake_type = 20`, RFC 8446 §4.4.4). TLS 1.3 may
 /// coalesce multiple handshake messages into one record, so we walk
 /// the whole plaintext rather than checking just the first byte.
+/// TLS handshake message header (RFC 8446 §4): 1-byte type + 24-bit
+/// length. Mirrors `tls_parser::TlsRecordHeader`'s shape but for the
+/// handshake layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TlsHandshakeHeader {
+    msg_type: TlsHandshakeType,
+    /// Body length in bytes. u24 on the wire, widened for ergonomics.
+    length: u32,
+}
+
+/// One TLS handshake message with its header and unparsed body —
+/// the handshake-layer analog of `tls_parser::TlsRawRecord`.
+#[derive(Clone, Debug)]
+struct TlsRawHandshakeMessage<'a> {
+    hdr: TlsHandshakeHeader,
+    data: &'a [u8],
+}
+
+/// Parse one TLS handshake message per RFC 8446 §4. Returns
+/// `(rest, msg)` per nom convention. Fails if the input is shorter
+/// than the header or the body extends past the end.
+fn parse_raw_handshake_message(i: &[u8]) -> IResult<&[u8], TlsRawHandshakeMessage<'_>> {
+    let (i, msg_type) = be_u8(i)?;
+    let (i, length) = be_u24(i)?;
+    let hdr = TlsHandshakeHeader {
+        msg_type: TlsHandshakeType(msg_type),
+        length,
+    };
+    let (i, data) = take(length as usize)(i)?;
+    Ok((i, TlsRawHandshakeMessage { hdr, data }))
+}
+
 fn contains_finished_message(plaintext: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 4 <= plaintext.len() {
-        let msg_type = plaintext[i];
-        let len = (usize::from(plaintext[i + 1]) << 16)
-            | (usize::from(plaintext[i + 2]) << 8)
-            | usize::from(plaintext[i + 3]);
-        if msg_type == 0x14 {
+    let mut buf = plaintext;
+    while let Ok((rest, msg)) = parse_raw_handshake_message(buf) {
+        if msg.hdr.msg_type == TlsHandshakeType::Finished {
             return true;
         }
-        let total = 4 + len;
-        if i + total > plaintext.len() {
-            break;
-        }
-        i += total;
+        buf = rest;
     }
     false
 }
 
 /// Heuristic: a TCP byte stream starts with a TLS handshake iff the
-/// first byte is `0x16` (handshake content type) and the legacy
-/// version field looks like a known TLS major (`0x03 0x{01..04}`).
-/// Called once per flow on the first non-empty payload of either
-/// direction.
+/// first record header parses, its type is `Handshake`, and its
+/// legacy version field is a known TLS 1.x major. Called once per
+/// flow on the first non-empty payload of either direction.
 #[must_use]
 pub fn looks_like_tls_handshake(first_payload: &[u8]) -> bool {
-    if first_payload.len() < 5 {
+    let Ok((_, hdr)) = parse_tls_record_header(first_payload) else {
         return false;
-    }
-    if first_payload[0] != TLS_CONTENT_TYPE_HANDSHAKE {
-        return false;
-    }
-    if first_payload[1] != 0x03 {
-        return false;
-    }
-    matches!(first_payload[2], 0x01..=0x04)
+    };
+    hdr.record_type == TlsRecordType::Handshake
+        && matches!(
+            hdr.version,
+            TlsVersion::Tls10 | TlsVersion::Tls11 | TlsVersion::Tls12 | TlsVersion::Tls13
+        )
 }
 
 #[cfg(test)]
@@ -941,7 +954,7 @@ mod tests {
         suite: AeadSuite,
         secret: &[u8],
         inner_plaintext: &[u8],
-        inner_type: u8,
+        inner_type: TlsRecordType,
         seq: u64,
     ) -> Vec<u8> {
         use aes_gcm::aead::Aead as _;
@@ -960,7 +973,7 @@ mod tests {
         }
 
         let mut inner = inner_plaintext.to_vec();
-        inner.push(inner_type);
+        inner.push(inner_type.0);
 
         // total wire length = inner + 16-byte AEAD tag
         let len = u16::try_from(inner.len() + 16).unwrap();
@@ -1026,10 +1039,10 @@ mod tests {
         let s2c_handshake = vec![0x11; secret_len];
         let s2c_application = vec![0x22; secret_len];
 
-        let secrets = crate::keylog::SessionSecrets {
+        let secrets = SessionSecrets {
             // Both secrets present. install_initial installs Handshake
             // first; the post-Finished signal in decrypt_application
-            // (`TLS_CONTENT_TYPE_HANDSHAKE` inner content under
+            // (`TlsRecordType::Handshake` inner content type under
             // handshake keys) triggers the Handshake → Application
             // promotion, and we then decrypt the app record at app
             // seq=0.
@@ -1058,8 +1071,8 @@ mod tests {
         let finished_record = encrypt_app_record(
             suite,
             &s2c_handshake,
-            &[0x14, 0x00, 0x00, 0x20],
-            TLS_CONTENT_TYPE_HANDSHAKE,
+            &[0x14, 0x00, 0x00, 0x00],
+            TlsRecordType::Handshake,
             0,
         );
         let kafka_frame: Vec<u8> = {
@@ -1073,7 +1086,7 @@ mod tests {
             suite,
             &s2c_application,
             &kafka_frame,
-            TLS_CONTENT_TYPE_APPLICATION_DATA,
+            TlsRecordType::ApplicationData,
             0,
         );
 
@@ -1110,7 +1123,7 @@ mod tests {
         let suite = AeadSuite::Aes128GcmSha256;
         let client_random = [0xDDu8; 32];
         let s2c_handshake = vec![0x99; 32];
-        let secrets = crate::keylog::SessionSecrets {
+        let secrets = SessionSecrets {
             server_handshake_traffic_secret: Some(s2c_handshake.clone()),
             client_handshake_traffic_secret: Some(vec![0x88; 32]),
             ..Default::default()
@@ -1128,8 +1141,8 @@ mod tests {
         let finished_record = encrypt_app_record(
             suite,
             &s2c_handshake,
-            &[0x14, 0x00, 0x00, 0x20],
-            TLS_CONTENT_TYPE_HANDSHAKE,
+            &[0x14, 0x00, 0x00, 0x00],
+            TlsRecordType::Handshake,
             0,
         );
         let mut tcp_buf = bytes::BytesMut::from(&finished_record[..]);
@@ -1170,7 +1183,7 @@ mod tests {
         // is better than no conversation.
         let suite = AeadSuite::Aes128GcmSha256;
         let client_random = [0xBBu8; 32];
-        let secrets = crate::keylog::SessionSecrets {
+        let secrets = SessionSecrets {
             server_handshake_traffic_secret: Some(vec![0x55; 32]),
             client_handshake_traffic_secret: Some(vec![0x66; 32]),
             ..Default::default()
@@ -1214,7 +1227,7 @@ mod tests {
         let store = Arc::new(KeylogStore::new());
         store.insert_for_test(
             &client_random,
-            crate::keylog::SessionSecrets {
+            SessionSecrets {
                 server_handshake_traffic_secret: Some(s2c_handshake.clone()),
                 client_handshake_traffic_secret: Some(vec![0x88; 32]),
                 ..Default::default()
@@ -1231,8 +1244,8 @@ mod tests {
         let finished_record = encrypt_app_record(
             suite,
             &s2c_handshake,
-            &[0x14, 0x00, 0x00, 0x20],
-            TLS_CONTENT_TYPE_HANDSHAKE,
+            &[0x14, 0x00, 0x00, 0x00],
+            TlsRecordType::Handshake,
             0,
         );
         let kafka_frame: Vec<u8> = {
@@ -1246,7 +1259,7 @@ mod tests {
             suite,
             &s2c_application,
             &kafka_frame,
-            TLS_CONTENT_TYPE_APPLICATION_DATA,
+            TlsRecordType::ApplicationData,
             0,
         );
 
@@ -1272,7 +1285,7 @@ mod tests {
         // (3) App secret lands (simulates keylog watcher firing).
         store.insert_for_test(
             &client_random,
-            crate::keylog::SessionSecrets {
+            SessionSecrets {
                 server_handshake_traffic_secret: Some(s2c_handshake),
                 server_traffic_secret_0: Some(s2c_application),
                 client_handshake_traffic_secret: Some(vec![0x88; 32]),
@@ -1306,7 +1319,7 @@ mod tests {
         let store = Arc::new(KeylogStore::new());
         store.insert_for_test(
             &client_random,
-            crate::keylog::SessionSecrets {
+            SessionSecrets {
                 server_handshake_traffic_secret: Some(vec![0x11; 32]),
                 client_handshake_traffic_secret: Some(vec![0x22; 32]),
                 ..Default::default()
@@ -1394,6 +1407,44 @@ mod tests {
         assert!(alive, "other direction stays alive");
         assert!(matches!(state.s2c.state, DirectionState::Aborted));
         assert!(matches!(state.c2s.state, DirectionState::Application(_)));
+    }
+
+    /// `contains_finished_message` must reject a truncated message —
+    /// header claims a 32-byte body but the body is missing. The
+    /// pre-tls-parser implementation accepted this (it checked the
+    /// type byte before validating length); the strict nom-based
+    /// parser requires `take(length)` to succeed, so the scan
+    /// terminates without detecting Finished. In production this is
+    /// safe because RFC 8446 §5.2's AEAD tag covers the entire
+    /// `TLSInnerPlaintext`, but we pin the behavior to catch any
+    /// regression that reintroduces the permissive form.
+    #[test]
+    fn contains_finished_message_rejects_truncated_finished() {
+        let truncated = [0x14, 0x00, 0x00, 0x20];
+        assert!(!contains_finished_message(&truncated));
+    }
+
+    /// TLS 1.3 coalesces multiple handshake messages into a single
+    /// record (RFC 8446 §5.1) — the server's flight typically packs
+    /// `EncryptedExtensions` + `Certificate` + `CertificateVerify` +
+    /// `Finished`. The scan must walk past the prefix messages and
+    /// detect the trailing `Finished`.
+    #[test]
+    fn contains_finished_message_finds_finished_in_coalesced_messages() {
+        // Header per RFC 8446 §4: 1-byte type + u24 length + body.
+        let msg = |ty: u8, body: &[u8]| -> Vec<u8> {
+            let len = u32::try_from(body.len()).expect("test body fits in u24");
+            let mut v = vec![ty];
+            v.extend_from_slice(&len.to_be_bytes()[1..]);
+            v.extend_from_slice(body);
+            v
+        };
+        let mut plaintext = Vec::new();
+        plaintext.extend(msg(0x08, &[])); // EncryptedExtensions
+        plaintext.extend(msg(0x0B, &[0u8; 32])); // Certificate
+        plaintext.extend(msg(0x0F, &[0u8; 64])); // CertificateVerify
+        plaintext.extend(msg(0x14, &[0u8; 32])); // Finished (SHA-256 MAC)
+        assert!(contains_finished_message(&plaintext));
     }
 
     #[test]
