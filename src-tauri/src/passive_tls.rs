@@ -220,24 +220,33 @@ pub enum TlsDir {
     ServerToClient,
 }
 
-/// One direction of a TLS flow: state machine + the buffered
-/// encrypted records we observed while in `NoKeys` (the keylog
-/// watcher hadn't caught up yet). When keys finally install, we
-/// drain and replay these in order so a fast loopback handshake
-/// doesn't lose the encrypted flight to the 250 ms watcher poll.
-#[derive(Debug, Default)]
+/// One direction of a TLS flow: self-contained per-direction state
+/// machine + buffered encrypted records observed while in `NoKeys`
+/// (the keylog watcher hadn't caught up yet). When keys finally
+/// install, we drain and replay these in order so a fast loopback
+/// handshake doesn't lose the encrypted flight to the 250 ms
+/// watcher poll. Holds its own `Arc<KeylogStore>` so install/promote
+/// can resolve secrets without re-routing through `TlsState`.
+#[derive(Debug)]
 struct DirectionFlow {
+    dir: TlsDir,
+    keylog: Arc<KeylogStore>,
     state: DirectionState,
     /// Bounded queue so a permanently-keyless flow can't consume
     /// unbounded memory.
     pending: VecDeque<([u8; 5], Vec<u8>)>,
-    /// One-shot guard for the AEAD-failure warn on this direction.
-    /// Per-direction (not per-flow) so a c2s desync doesn't suppress
-    /// the s2c warn, and vice versa.
-    aead_fail_warned: bool,
 }
 
 impl DirectionFlow {
+    const fn new(dir: TlsDir, keylog: Arc<KeylogStore>) -> Self {
+        Self {
+            dir,
+            keylog,
+            state: DirectionState::NoKeys,
+            pending: VecDeque::new(),
+        }
+    }
+
     const fn is_application(&self) -> bool {
         matches!(self.state, DirectionState::Application(_))
     }
@@ -264,71 +273,84 @@ impl DirectionFlow {
         std::mem::take(&mut self.pending)
     }
 
-    /// Transition `Handshake → AwaitingApplicationKeys`. The handshake
-    /// keys are dropped: the next record on the wire is
-    /// application-keyed, so they will never be used again. No-op
-    /// for any other state (re-observed Finished in a later replay
-    /// is idempotent).
-    fn mark_finished_seen(&mut self) {
-        if matches!(self.state, DirectionState::Handshake(_)) {
-            self.state = DirectionState::AwaitingApplicationKeys;
-        }
-    }
-
     /// Install `Handshake` keys onto a `NoKeys` direction so the
     /// EE/Cert/CertVerify/Finished flight decrypts correctly. The
     /// post-decrypt Finished signal then drives the transition to
-    /// `Application`. We always have the handshake secret here: the
-    /// flow is only TLS-tracked when we observed `ClientHello`, and
-    /// the JVM agent writes the handshake secret before the app one.
-    fn install_initial(&mut self, dir: TlsDir, suite: AeadSuite, handshake_secret: Option<&[u8]>) {
+    /// `Application`. No-op when any of suite/`client_random`/the
+    /// per-direction handshake secret is still missing — the keylog
+    /// watcher lags the wire, so each event probes both directions
+    /// and we install when all three line up.
+    fn try_install_keys(&mut self, suite: Option<AeadSuite>, client_random: Option<[u8; 32]>) {
         if !matches!(self.state, DirectionState::NoKeys) {
             return;
         }
+        let Some(suite) = suite else { return };
+        let Some(random) = client_random else { return };
+        let Some(secrets) = self.keylog.get(&random) else {
+            return;
+        };
+        let handshake_secret = match self.dir {
+            TlsDir::ClientToServer => secrets.client_handshake_traffic_secret,
+            TlsDir::ServerToClient => secrets.server_handshake_traffic_secret,
+        };
         let Some(secret) = handshake_secret else {
             return;
         };
-        if let Some(keys) = DirectionKeys::derive(suite, secret) {
-            info!(?dir, suite = ?suite, "passive_tls: installed Handshake keys");
+        if let Some(keys) = DirectionKeys::derive(suite, &secret) {
+            info!(dir = ?self.dir, suite = ?suite, "passive_tls: installed Handshake keys");
             self.state = DirectionState::Handshake(keys);
         }
     }
 
     /// Promote `AwaitingApplicationKeys` → `Application` if the
-    /// matching `*_TRAFFIC_SECRET_0` is available. No-op otherwise —
-    /// the caller probes both directions on every key event, so each
-    /// side promotes the moment its own preconditions are met.
-    fn try_promote_to_application(&mut self, dir: TlsDir, suite: AeadSuite, secret: Option<&[u8]>) {
+    /// matching `*_TRAFFIC_SECRET_0` is available. No-op otherwise.
+    fn try_promote_to_application(
+        &mut self,
+        suite: Option<AeadSuite>,
+        client_random: Option<[u8; 32]>,
+    ) {
         if !matches!(self.state, DirectionState::AwaitingApplicationKeys) {
             return;
         }
-        let Some(secret) = secret else { return };
-        if let Some(keys) = DirectionKeys::derive(suite, secret) {
-            info!(?dir, "passive_tls: promoted Handshake → Application");
+        let Some(suite) = suite else { return };
+        let Some(random) = client_random else { return };
+        let Some(secrets): Option<SessionSecrets> = self.keylog.get(&random) else {
+            return;
+        };
+        let app_secret = match self.dir {
+            TlsDir::ClientToServer => secrets.client_traffic_secret_0,
+            TlsDir::ServerToClient => secrets.server_traffic_secret_0,
+        };
+        let Some(secret) = app_secret else { return };
+        if let Some(keys) = DirectionKeys::derive(suite, &secret) {
+            info!(dir = ?self.dir, "passive_tls: promoted Handshake → Application");
             self.state = DirectionState::Application(keys);
         }
     }
 
-    /// Emit a single `warn!` per direction lifetime when AEAD decrypt
-    /// fails. Includes the diagnostics a real desync investigation
-    /// would need: cipher suite, sequence number at the attempt,
-    /// whether we were under handshake or application keys, and the
-    /// `client_random` (so the user can grep the keylog).
-    fn warn_aead_failure_once(
-        &mut self,
-        suite: AeadSuite,
-        under_handshake_keys: bool,
-        seq: u64,
-        dir: TlsDir,
-        client_random: Option<[u8; 32]>,
-    ) {
-        if self.aead_fail_warned {
-            return;
-        }
-        self.aead_fail_warned = true;
+    /// Transition this direction to `Aborted` and emit a single
+    /// diagnostic `warn!` with the data a real desync investigation
+    /// needs: cipher suite, seq at the failing attempt, whether we
+    /// were under handshake or application keys, and the
+    /// `client_random` (so the user can grep the keylog). Naturally
+    /// one-shot: `decrypt_record` short-circuits on `Aborted`, so
+    /// this is called at most once per direction lifetime.
+    ///
+    /// Caller invariant: state must be `Handshake` or `Application`
+    /// (i.e., called from `decrypt_record`'s AEAD-fail branch). `seq`
+    /// is read post-failure when `DirectionKeys::decrypt` has already
+    /// advanced the counter, so we subtract 1 to recover the value
+    /// the failing AEAD attempt actually used.
+    fn abort_on_aead_failure(&mut self, client_random: Option<[u8; 32]>) {
+        let (suite, seq, under_handshake_keys) = match &self.state {
+            DirectionState::Handshake(keys) => (keys.suite, keys.seq.wrapping_sub(1), true),
+            DirectionState::Application(keys) => (keys.suite, keys.seq.wrapping_sub(1), false),
+            _ => unreachable!("abort_on_aead_failure requires a keyed state"),
+        };
+        self.state = DirectionState::Aborted;
         let cr = client_random.as_ref().map(hex::encode);
         warn!(
-            ?dir,
+            dir = ?self.dir,
             cipher = ?suite,
             seq,
             handshake_keys = under_handshake_keys,
@@ -337,59 +359,35 @@ impl DirectionFlow {
         );
     }
 
-    /// Attempt to decrypt one record under this direction's current
-    /// keys, advancing the seq counter via `DirectionKeys::decrypt`.
-    /// On AEAD failure, emits the one-shot warn and self-transitions
-    /// to `Aborted` — the seq counter has already advanced, so
-    /// retrying would silently desync further.
-    fn try_decrypt(
-        &mut self,
-        header: [u8; 5],
-        body: &[u8],
-        dir: TlsDir,
-        client_random: Option<[u8; 32]>,
-    ) -> DecryptOutcome {
-        let was_handshake = matches!(self.state, DirectionState::Handshake(_));
-        let keys = match &mut self.state {
-            DirectionState::Handshake(keys) | DirectionState::Application(keys) => keys,
-            DirectionState::NoKeys | DirectionState::AwaitingApplicationKeys => {
-                return DecryptOutcome::NotReady
-            }
-            DirectionState::Aborted => return DecryptOutcome::Aborted,
-        };
-        let suite = keys.suite;
-        let seq = keys.seq;
-        if let Some(plaintext) = keys.decrypt(header, body) {
-            DecryptOutcome::Ok(plaintext)
-        } else {
-            self.state = DirectionState::Aborted;
-            self.warn_aead_failure_once(suite, was_handshake, seq, dir, client_random);
-            DecryptOutcome::Aborted
-        }
-    }
-
     /// Decrypt one TLS record and dispatch on its inner content type:
     /// `application_data` → append to `plaintext_out`; `handshake`
-    /// containing Finished → transition to `AwaitingApplicationKeys`.
-    /// On `NotReady` (no usable keys yet), the record is buffered
-    /// for replay when keys land — the caller doesn't manage that.
-    /// Returns `Err(())` when the direction is now dead (failed
-    /// decrypt or already aborted); the caller stops iterating.
+    /// containing Finished → transition to `AwaitingApplicationKeys`
+    /// and immediately attempt the `AwaitingApp → Application`
+    /// promotion so the next record in this same drain decrypts
+    /// under app keys.
+    ///
+    /// When state has no usable keys (`NoKeys`/`AwaitingApplicationKeys`),
+    /// the record is buffered for replay when keys land. `Err(())`
+    /// when the direction is now dead (caller stops iterating).
     fn decrypt_record(
         &mut self,
+        suite: Option<AeadSuite>,
+        client_random: Option<[u8; 32]>,
         header: [u8; 5],
         body: &[u8],
         plaintext_out: &mut bytes::BytesMut,
-        dir: TlsDir,
-        client_random: Option<[u8; 32]>,
     ) -> Result<(), ()> {
-        let plaintext = match self.try_decrypt(header, body, dir, client_random) {
-            DecryptOutcome::Ok(plaintext) => plaintext,
-            DecryptOutcome::NotReady => {
+        let keys = match &mut self.state {
+            DirectionState::Handshake(keys) | DirectionState::Application(keys) => keys,
+            DirectionState::NoKeys | DirectionState::AwaitingApplicationKeys => {
                 self.buffer(header, body);
                 return Ok(());
             }
-            DecryptOutcome::Aborted => return Err(()),
+            DirectionState::Aborted => return Err(()),
+        };
+        let Some(plaintext) = keys.decrypt(header, body) else {
+            self.abort_on_aead_failure(client_random);
+            return Err(());
         };
 
         let Some(type_pos) = plaintext.iter().rposition(|&b| b != 0) else {
@@ -402,31 +400,83 @@ impl DirectionFlow {
                 plaintext_out.extend_from_slice(inner);
             }
             TlsRecordType::Handshake if contains_finished_message(inner) => {
-                self.mark_finished_seen();
+                self.state = DirectionState::AwaitingApplicationKeys;
+                self.try_promote_to_application(suite, client_random);
             }
             _ => {}
         }
         Ok(())
     }
-}
 
-/// Outcome of one AEAD attempt on a `DirectionFlow`.
-enum DecryptOutcome {
-    /// `NoKeys`/`AwaitingApplicationKeys` — caller should buffer and
-    /// retry on next key event.
-    NotReady,
-    /// Direction is dead — either was already `Aborted`, or this
-    /// attempt just failed AEAD and transitioned. Caller drops the
-    /// record and stops iterating.
-    Aborted,
-    Ok(Vec<u8>),
+    /// State-advance + drain. Returns `Err(())` if a buffered record
+    /// aborted the direction.
+    ///
+    /// Bails early if state has no usable keys after the advance:
+    /// every drained record would just re-buffer, wasting a
+    /// `take_pending` + N pushes. The next event (live record or
+    /// watcher callback) will retry once keys actually land.
+    /// `Aborted` is deliberately NOT in the skip set — falling
+    /// through lets the loop's first iter return `Err` via the
+    /// `Aborted` state arm in `decrypt_record`, dropping the rest
+    /// of the `drained` Vec and clearing the pending queue for a
+    /// dead direction.
+    fn try_drain_pending(
+        &mut self,
+        suite: Option<AeadSuite>,
+        client_random: Option<[u8; 32]>,
+        plaintext_out: &mut bytes::BytesMut,
+    ) -> Result<(), ()> {
+        self.try_install_keys(suite, client_random);
+        self.try_promote_to_application(suite, client_random);
+        if matches!(
+            self.state,
+            DirectionState::NoKeys | DirectionState::AwaitingApplicationKeys
+        ) {
+            return Ok(());
+        }
+        let drained = self.take_pending();
+        if drained.is_empty() {
+            return Ok(());
+        }
+        info!(
+            dir = ?self.dir,
+            count = drained.len(),
+            "passive_tls: replaying buffered records"
+        );
+        for (h, b) in drained {
+            self.decrypt_record(suite, client_random, h, &b, plaintext_out)?;
+        }
+        Ok(())
+    }
+
+    /// Top of the `AppData` hot path: drain anything buffered (which
+    /// also advances state up-front), then process the live record.
+    /// Abort short-circuits — no point trying the live record on a
+    /// dead direction.
+    fn decrypt_application(
+        &mut self,
+        suite: Option<AeadSuite>,
+        client_random: Option<[u8; 32]>,
+        header: [u8; 5],
+        body: &[u8],
+        plaintext_out: &mut bytes::BytesMut,
+    ) {
+        if self
+            .try_drain_pending(suite, client_random, plaintext_out)
+            .is_err()
+        {
+            return;
+        }
+        let _ = self.decrypt_record(suite, client_random, header, body, plaintext_out);
+    }
 }
 
 /// One TLS 1.3 session's worth of decryption state. Held inside the
-/// `Flow` next to the TCP reassembly buffers.
+/// `Flow` next to the TCP reassembly buffers. Owns cross-direction
+/// session-level state (`client_random`, `suite`); per-direction
+/// state lives on the two `DirectionFlow`s.
 #[derive(Debug)]
 pub struct TlsState {
-    keylog: Arc<KeylogStore>,
     /// Set when we parse a `ClientHello` on c2s. Stays `None` for
     /// flows that started mid-stream (no `ClientHello` observed) —
     /// such flows never decrypt; they sit in `NoKeys` forever.
@@ -451,11 +501,10 @@ impl TlsState {
     #[must_use]
     pub fn new(keylog: Arc<KeylogStore>) -> Self {
         Self {
-            keylog,
             client_random: None,
             suite: None,
-            c2s: DirectionFlow::default(),
-            s2c: DirectionFlow::default(),
+            c2s: DirectionFlow::new(TlsDir::ClientToServer, Arc::clone(&keylog)),
+            s2c: DirectionFlow::new(TlsDir::ServerToClient, keylog),
             hello_parse_warned: false,
         }
     }
@@ -548,7 +597,15 @@ impl TlsState {
                 self.parse_plaintext_handshake(dir, record.data);
             }
             TlsRecordType::ApplicationData => {
-                self.decrypt_application(dir, header, record.data, plaintext_out);
+                let suite = self.suite;
+                let cr = self.client_random;
+                self.flow_mut(dir).decrypt_application(
+                    suite,
+                    cr,
+                    header,
+                    record.data,
+                    plaintext_out,
+                );
             }
             // ChangeCipherSpec (TLS 1.3 middlebox-traversal noise),
             // Alert, and unknown content types all flow through here.
@@ -599,102 +656,6 @@ impl TlsState {
         }
     }
 
-    fn decrypt_application(
-        &mut self,
-        dir: TlsDir,
-        header: [u8; 5],
-        body: &[u8],
-        plaintext_out: &mut bytes::BytesMut,
-    ) {
-        // Late key install + late upgrade. The keylog file is written
-        // by the JVM agent in two waves: handshake secrets after
-        // ServerHello, application secrets after Finished. Our
-        // watcher's 250 ms poll lags both. On a fast loopback
-        // handshake, by the time we observe encrypted records the
-        // wire has often already advanced past the handshake flight.
-        let no_keys_before = matches!(self.flow(dir).state, DirectionState::NoKeys);
-        // ONLY install on NoKeys here. Do NOT try-promote on Handshake
-        // state — `DirectionFlow::decrypt_record` calls
-        // `mark_finished_seen` when an inner-handshake record contains
-        // Finished, which is the canonical Handshake →
-        // AwaitingApplicationKeys transition. The keylog ingest
-        // callback also calls try_drain_pending
-        // which handles the late-app-secret case.
-        if no_keys_before {
-            self.try_install_keys();
-        }
-
-        // We just transitioned NoKeys → keyed. Drain the buffered
-        // records in order BEFORE processing the current one, so the
-        // peer's wire sequence (seq=0, 1, 2, …) matches our
-        // freshly-installed keys.seq=0 starting from the first
-        // buffered record. `decrypt_record` re-buffers any records
-        // still `NotReady` (e.g. handshake done but app secret late).
-        if no_keys_before && !matches!(self.flow(dir).state, DirectionState::NoKeys) {
-            let drained = self.flow_mut(dir).take_pending();
-            if !drained.is_empty() {
-                info!(
-                    ?dir,
-                    count = drained.len(),
-                    "passive_tls: replaying buffered records after late key install"
-                );
-                for (h, b) in drained {
-                    if self.decrypt_one_record(dir, h, &b, plaintext_out).is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-
-        // Live record. `decrypt_record` buffers if NoKeys /
-        // AwaitingApplicationKeys, decrypts otherwise.
-        let _ = self.decrypt_one_record(dir, header, body, plaintext_out);
-    }
-
-    /// Promote-then-delegate wrapper around `DirectionFlow::decrypt_record`.
-    /// Tries `AwaitingApplicationKeys → Application` first (so a record
-    /// that just crossed the Finished boundary decrypts under the new
-    /// keys), then forwards. `decrypt_record` handles the rest —
-    /// including buffering `NotReady` records into the direction's
-    /// pending queue.
-    ///
-    /// Returns `Ok(())` when the record was consumed (decrypted or
-    /// buffered) and `Err(())` when the direction is now dead (AEAD
-    /// failure or already aborted) — the caller stops iterating.
-    fn decrypt_one_record(
-        &mut self,
-        dir: TlsDir,
-        header: [u8; 5],
-        body: &[u8],
-        plaintext_out: &mut bytes::BytesMut,
-    ) -> Result<(), ()> {
-        // Pre-check: if we've seen Finished, the next record is
-        // application-keyed — try to promote BEFORE delegating. If
-        // the app secret hasn't landed yet, the state stays
-        // `AwaitingApplicationKeys` and `decrypt_record` will buffer
-        // via its `NotReady` path.
-        if matches!(
-            self.flow(dir).state,
-            DirectionState::AwaitingApplicationKeys
-        ) {
-            self.try_promote_to_application();
-        }
-        let cr = self.client_random;
-        self.flow_mut(dir)
-            .decrypt_record(header, body, plaintext_out, dir, cr)
-    }
-
-    /// Install `Handshake` keys onto whichever direction is still
-    /// `NoKeys`, using the handshake secret from the keylog so the
-    /// EE/Cert/CertVerify/Finished flight decrypts correctly. No-op
-    /// for any direction lacking the secret — mid-session attach is
-    /// not supported (the flow is only tracked when we observed
-    /// `ClientHello`).
-    ///
-    /// Crucially, does NOT promote `Handshake → Application`; that
-    /// transition is driven by `try_promote_to_application` from the
-    /// post-Finished signal. The eager-promote path was the original
-    /// critical bug.
     /// Warn-once on a `ClientHello`/`ServerHello` parse failure. The
     /// flow is stranded — without the parsed Hello we have no
     /// `client_random`/`suite`, so we can never look up keys. One
@@ -719,48 +680,19 @@ impl TlsState {
         );
     }
 
+    /// Eagerly install `Handshake` keys on BOTH directions — called
+    /// from `parse_plaintext_handshake`'s `ServerHello` arm (when
+    /// `suite` first becomes known) and from tests. Each direction
+    /// does its own keylog lookup against this session's
+    /// `client_random`; no-op for any direction lacking secrets.
+    /// Crucially does NOT promote `Handshake → Application` — that
+    /// transition is driven from `DirectionFlow::decrypt_record`'s
+    /// post-Finished signal.
     fn try_install_keys(&mut self) {
-        let Some(suite) = self.suite else { return };
-        let Some(random) = self.client_random else {
-            return;
-        };
-        let Some(secrets): Option<SessionSecrets> = self.keylog.get(&random) else {
-            return;
-        };
-        self.c2s.install_initial(
-            TlsDir::ClientToServer,
-            suite,
-            secrets.client_handshake_traffic_secret.as_deref(),
-        );
-        self.s2c.install_initial(
-            TlsDir::ServerToClient,
-            suite,
-            secrets.server_handshake_traffic_secret.as_deref(),
-        );
-    }
-
-    /// Probe both directions for `AwaitingApplicationKeys →
-    /// Application` promotion. Each side independently checks its
-    /// own state and the corresponding `*_TRAFFIC_SECRET_0` — no-op
-    /// for any direction whose preconditions aren't met yet.
-    fn try_promote_to_application(&mut self) {
-        let Some(suite) = self.suite else { return };
-        let Some(random) = self.client_random else {
-            return;
-        };
-        let Some(secrets): Option<SessionSecrets> = self.keylog.get(&random) else {
-            return;
-        };
-        self.c2s.try_promote_to_application(
-            TlsDir::ClientToServer,
-            suite,
-            secrets.client_traffic_secret_0.as_deref(),
-        );
-        self.s2c.try_promote_to_application(
-            TlsDir::ServerToClient,
-            suite,
-            secrets.server_traffic_secret_0.as_deref(),
-        );
+        let suite = self.suite;
+        let cr = self.client_random;
+        self.c2s.try_install_keys(suite, cr);
+        self.s2c.try_install_keys(suite, cr);
     }
 
     /// `true` once both directions have application-traffic keys —
@@ -786,45 +718,15 @@ impl TlsState {
     }
 
     /// Event-driven drain. Called from `PassiveInner` whenever the
-    /// keylog watcher signals new secrets have landed. Attempts to
-    /// install/upgrade keys for `dir` and replays any buffered
-    /// records into `plaintext_out`. Returns `true` if any
-    /// plaintext was emitted (caller then slices Kafka frames from
-    /// `plaintext_out`).
-    pub fn try_drain_pending(&mut self, dir: TlsDir, plaintext_out: &mut bytes::BytesMut) -> bool {
-        match &self.flow(dir).state {
-            DirectionState::NoKeys => self.try_install_keys(),
-            DirectionState::Handshake(_) | DirectionState::AwaitingApplicationKeys => {
-                self.try_promote_to_application();
-            }
-            DirectionState::Application(_) | DirectionState::Aborted => {}
-        }
-        if matches!(
-            self.flow(dir).state,
-            DirectionState::NoKeys | DirectionState::Aborted
-        ) {
-            return false;
-        }
-        let drained = self.flow_mut(dir).take_pending();
-        if drained.is_empty() {
-            return false;
-        }
-        info!(
-            ?dir,
-            count = drained.len(),
-            "passive_tls: keylog-triggered replay of buffered records"
-        );
-        let before_len = plaintext_out.len();
-        // `decrypt_record` re-buffers `NotReady` records into the
-        // direction's pending queue, which we just emptied via
-        // `take_pending`, so the loop both replays and re-queues in
-        // order.
-        for (h, b) in drained {
-            if self.decrypt_one_record(dir, h, &b, plaintext_out).is_err() {
-                break;
-            }
-        }
-        plaintext_out.len() > before_len
+    /// keylog watcher signals new secrets have landed. Delegates to
+    /// the direction's own drain, which installs/promotes as
+    /// appropriate and replays buffered records.
+    pub fn try_drain_pending(&mut self, dir: TlsDir, plaintext_out: &mut bytes::BytesMut) {
+        let suite = self.suite;
+        let cr = self.client_random;
+        let _ = self
+            .flow_mut(dir)
+            .try_drain_pending(suite, cr, plaintext_out);
     }
 }
 
@@ -1029,10 +931,10 @@ mod tests {
 
     /// End-to-end decrypt path for all three TLS 1.3 cipher suites.
     /// Covers the typical real-world case: keylog carries both
-    /// handshake and application secrets, our state machine installs
-    /// `Application` directly (preferring app secrets when both are
-    /// present), and the first record we feed is an `application_data`
-    /// payload at app-seq=0.
+    /// handshake and application secrets; `try_install_keys` puts
+    /// the state machine in `Handshake`, the post-Finished signal
+    /// promotes to `Application`, and the first application record
+    /// decrypts at app-seq=0.
     fn run_end_to_end_for_suite(suite: AeadSuite) {
         let secret_len = secret_len_for(suite);
         let client_random = [0xAAu8; 32];
@@ -1040,8 +942,8 @@ mod tests {
         let s2c_application = vec![0x22; secret_len];
 
         let secrets = SessionSecrets {
-            // Both secrets present. install_initial installs Handshake
-            // first; the post-Finished signal in decrypt_application
+            // Both secrets present. try_install_keys installs Handshake
+            // first; the post-Finished signal in decrypt_record
             // (`TlsRecordType::Handshake` inner content type under
             // handshake keys) triggers the Handshake → Application
             // promotion, and we then decrypt the app record at app
@@ -1211,6 +1113,133 @@ mod tests {
         );
     }
 
+    /// Both directions reach `Aborted` independently. Replaces the
+    /// per-direction `aead_fail_warned` gate test that the refactor
+    /// retired: the property now lives in the state machine (each
+    /// direction owns its own `Aborted`), so a future change that
+    /// shares abort state across directions would regress here.
+    #[test]
+    fn both_directions_can_abort_independently() {
+        let suite = AeadSuite::Aes128GcmSha256;
+        let client_random = [0xCCu8; 32];
+        let secrets = SessionSecrets {
+            server_handshake_traffic_secret: Some(vec![0x11; 32]),
+            client_handshake_traffic_secret: Some(vec![0x22; 32]),
+            ..Default::default()
+        };
+        let store = Arc::new(KeylogStore::new());
+        store.insert_for_test(&client_random, secrets);
+        let mut state = TlsState::new(Arc::clone(&store));
+        state.client_random = Some(client_random);
+        state.suite = Some(suite);
+        state.try_install_keys();
+
+        let bogus = || {
+            let mut b = bytes::BytesMut::new();
+            b.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x18]);
+            b.extend_from_slice(&[0u8; 24]);
+            b
+        };
+        let mut plaintext_out = bytes::BytesMut::new();
+
+        state.ingest(TlsDir::ClientToServer, &mut bogus(), &mut plaintext_out);
+        assert!(matches!(state.c2s.state, DirectionState::Aborted));
+        assert!(
+            !matches!(state.s2c.state, DirectionState::Aborted),
+            "s2c must NOT inherit c2s's abort"
+        );
+
+        // s2c abort must still happen after c2s already aborted.
+        let alive = state.ingest(TlsDir::ServerToClient, &mut bogus(), &mut plaintext_out);
+        assert!(
+            !alive,
+            "both directions aborted → flow is dead and ingest returns false"
+        );
+        assert!(matches!(state.s2c.state, DirectionState::Aborted));
+    }
+
+    /// `decrypt_application` short-circuits the live record when
+    /// `try_drain_pending` aborts the direction on a buffered record.
+    /// Without the short-circuit, the live record would AEAD-attempt
+    /// under the just-aborted direction and the `let _ = ` discard
+    /// would silently lose the diagnostic.
+    #[test]
+    fn decrypt_application_skips_live_record_when_drain_aborts() {
+        let suite = AeadSuite::Aes128GcmSha256;
+        let client_random = [0xADu8; 32];
+        let s2c_handshake = vec![0x21; 32];
+        let s2c_application_real = vec![0x32; 32];
+        let s2c_application_wrong = vec![0x99; 32];
+
+        // Phase 1: only handshake secret. Drive to AwaitingApplicationKeys
+        // and buffer a bogus app-keyed record (r1 encrypted under the
+        // WRONG secret — will AEAD-fail when we replay it under the
+        // app secret that lands in phase 2).
+        let store = Arc::new(KeylogStore::new());
+        store.insert_for_test(
+            &client_random,
+            SessionSecrets {
+                server_handshake_traffic_secret: Some(s2c_handshake.clone()),
+                client_handshake_traffic_secret: Some(vec![0x44; 32]),
+                ..Default::default()
+            },
+        );
+        let mut state = TlsState::new(Arc::clone(&store));
+        state.client_random = Some(client_random);
+        state.suite = Some(suite);
+        state.try_install_keys();
+
+        let finished = encrypt_app_record(
+            suite,
+            &s2c_handshake,
+            &[0x14, 0x00, 0x00, 0x00],
+            TlsRecordType::Handshake,
+            0,
+        );
+        let r1_bogus = encrypt_app_record(
+            suite,
+            &s2c_application_wrong,
+            b"\x00\x00\x00\x05hello",
+            TlsRecordType::ApplicationData,
+            0,
+        );
+        let mut tcp_buf = bytes::BytesMut::new();
+        tcp_buf.extend_from_slice(&finished);
+        tcp_buf.extend_from_slice(&r1_bogus);
+        let mut plaintext_out = bytes::BytesMut::new();
+        state.ingest(TlsDir::ServerToClient, &mut tcp_buf, &mut plaintext_out);
+        assert_eq!(state.s2c.pending.len(), 1, "r1 buffered");
+
+        // Phase 2: the REAL app secret lands and a well-formed live r2
+        // arrives under it. The drain replays r1 → AEAD-fails →
+        // direction Aborted. `decrypt_application` must short-circuit
+        // and NOT attempt r2; plaintext_out must stay empty.
+        store.insert_for_test(
+            &client_random,
+            SessionSecrets {
+                server_handshake_traffic_secret: Some(s2c_handshake),
+                server_traffic_secret_0: Some(s2c_application_real.clone()),
+                client_handshake_traffic_secret: Some(vec![0x44; 32]),
+                ..Default::default()
+            },
+        );
+        let r2 = encrypt_app_record(
+            suite,
+            &s2c_application_real,
+            b"\x00\x00\x00\x05world",
+            TlsRecordType::ApplicationData,
+            1,
+        );
+        let mut tcp_buf = bytes::BytesMut::from(&r2[..]);
+        state.ingest(TlsDir::ServerToClient, &mut tcp_buf, &mut plaintext_out);
+
+        assert!(matches!(state.s2c.state, DirectionState::Aborted));
+        assert!(
+            plaintext_out.is_empty(),
+            "live r2 must NOT be processed after drain aborts the direction"
+        );
+    }
+
     /// Late app-secret arrival: after observing Finished while only
     /// the handshake secret is in the keylog, a subsequent keylog
     /// watcher event lands the app secret and `try_drain_pending`
@@ -1294,11 +1323,7 @@ mod tests {
         );
 
         // (4) try_drain_pending promotes and replays.
-        let emitted = state.try_drain_pending(TlsDir::ServerToClient, &mut plaintext_out);
-        assert!(
-            emitted,
-            "drain must emit plaintext from the replayed record"
-        );
+        state.try_drain_pending(TlsDir::ServerToClient, &mut plaintext_out);
         assert!(matches!(state.s2c.state, DirectionState::Application(_)));
         assert_eq!(
             &plaintext_out[..],
@@ -1308,20 +1333,27 @@ mod tests {
         assert!(state.s2c.pending.is_empty(), "queue drained");
     }
 
-    /// Per-direction warn gate: a c2s desync must not silence the
-    /// s2c warn, and vice versa. The gate moved from `TlsState`
-    /// (per-flow) to `DirectionFlow` (per-direction) in the refactor,
-    /// so each direction's `aead_fail_warned` flips independently.
+    /// FIFO ordering across two ingest calls: state reaches
+    /// `AwaitingApplicationKeys` with pending=\[r1] (first post-Finished
+    /// record buffered while no app secret was available); on the next
+    /// ingest the app secret has landed and a live r2 arrives. The
+    /// upfront `try_drain_pending` must drain r1 before r2 is processed,
+    /// otherwise r2 (wire-seq=1) would decrypt under freshly-installed
+    /// seq=0 keys and AEAD-fail.
     #[test]
-    fn aead_fail_warn_gate_is_per_direction() {
+    fn per_record_promote_does_not_skip_ahead_of_buffered_records() {
         let suite = AeadSuite::Aes128GcmSha256;
-        let client_random = [0xCCu8; 32];
+        let client_random = [0xFEu8; 32];
+        let s2c_handshake = vec![0x12; 32];
+        let s2c_application = vec![0x34; 32];
+
         let store = Arc::new(KeylogStore::new());
+        // Phase 1: only handshake secret present.
         store.insert_for_test(
             &client_random,
             SessionSecrets {
-                server_handshake_traffic_secret: Some(vec![0x11; 32]),
-                client_handshake_traffic_secret: Some(vec![0x22; 32]),
+                server_handshake_traffic_secret: Some(s2c_handshake.clone()),
+                client_handshake_traffic_secret: Some(vec![0x56; 32]),
                 ..Default::default()
             },
         );
@@ -1329,32 +1361,72 @@ mod tests {
         state.client_random = Some(client_random);
         state.suite = Some(suite);
         state.try_install_keys();
-        assert!(!state.c2s.aead_fail_warned);
-        assert!(!state.s2c.aead_fail_warned);
 
-        let mut bogus = {
-            let mut b = bytes::BytesMut::new();
-            b.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x18]);
-            b.extend_from_slice(&[0u8; 24]);
-            b
-        };
+        // Drive state to AwaitingApplicationKeys via a Finished
+        // record + queue the FIRST app-keyed record (r1, wire-seq=0)
+        // while no app secret is available.
+        let finished = encrypt_app_record(
+            suite,
+            &s2c_handshake,
+            &[0x14, 0x00, 0x00, 0x00],
+            TlsRecordType::Handshake,
+            0,
+        );
+        let kafka_frame_1: Vec<u8> = b"\x00\x00\x00\x05hello".to_vec();
+        let r1 = encrypt_app_record(
+            suite,
+            &s2c_application,
+            &kafka_frame_1,
+            TlsRecordType::ApplicationData,
+            0, // wire-seq=0
+        );
+        let mut tcp_buf = bytes::BytesMut::new();
+        tcp_buf.extend_from_slice(&finished);
+        tcp_buf.extend_from_slice(&r1);
         let mut plaintext_out = bytes::BytesMut::new();
+        state.ingest(TlsDir::ServerToClient, &mut tcp_buf, &mut plaintext_out);
+        assert!(matches!(
+            state.s2c.state,
+            DirectionState::AwaitingApplicationKeys
+        ));
+        assert_eq!(state.s2c.pending.len(), 1, "r1 buffered");
 
-        // Trigger AEAD failure on c2s — gates the c2s warn only.
-        state.ingest(
-            TlsDir::ClientToServer,
-            &mut bogus.clone(),
-            &mut plaintext_out,
+        // Phase 2: app secret lands. The next ingest call must
+        // drain r1 BEFORE processing the live r2, regardless of
+        // any race between the upfront promote and per-record
+        // promote inside `try_drain_pending`.
+        store.insert_for_test(
+            &client_random,
+            SessionSecrets {
+                server_handshake_traffic_secret: Some(s2c_handshake),
+                server_traffic_secret_0: Some(s2c_application.clone()),
+                client_handshake_traffic_secret: Some(vec![0x56; 32]),
+                ..Default::default()
+            },
         );
-        assert!(state.c2s.aead_fail_warned, "c2s warn must be gated");
+        let kafka_frame_2: Vec<u8> = b"\x00\x00\x00\x05world".to_vec();
+        let r2 = encrypt_app_record(
+            suite,
+            &s2c_application,
+            &kafka_frame_2,
+            TlsRecordType::ApplicationData,
+            1, // wire-seq=1
+        );
+        let mut tcp_buf = bytes::BytesMut::from(&r2[..]);
+        state.ingest(TlsDir::ServerToClient, &mut tcp_buf, &mut plaintext_out);
+
         assert!(
-            !state.s2c.aead_fail_warned,
-            "s2c warn must NOT be silenced by c2s failure"
+            matches!(state.s2c.state, DirectionState::Application(_)),
+            "should have promoted"
         );
-
-        // Trigger AEAD failure on s2c — independently gates the s2c warn.
-        state.ingest(TlsDir::ServerToClient, &mut bogus, &mut plaintext_out);
-        assert!(state.s2c.aead_fail_warned, "s2c warn must now be gated");
+        assert!(state.s2c.pending.is_empty(), "queue drained");
+        let mut expected = kafka_frame_1;
+        expected.extend_from_slice(&kafka_frame_2);
+        assert_eq!(
+            &plaintext_out[..],
+            &expected[..],
+            "r1 must decrypt before r2 (FIFO order)"
+        );
     }
 
     /// `ingest` short-circuits when the direction is already

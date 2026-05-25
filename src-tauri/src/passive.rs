@@ -758,11 +758,11 @@ impl PassiveInner {
                 // Always attempt to decrypt both directions — the
                 // plaintext just accumulates in each side's
                 // `plaintext_buffer`.
-                let _ = tls.try_drain_pending(
+                tls.try_drain_pending(
                     crate::passive_tls::TlsDir::ClientToServer,
                     &mut flow.client_to_broker.plaintext_buffer,
                 );
-                let _ = tls.try_drain_pending(
+                tls.try_drain_pending(
                     crate::passive_tls::TlsDir::ServerToClient,
                     &mut flow.broker_to_client.plaintext_buffer,
                 );
